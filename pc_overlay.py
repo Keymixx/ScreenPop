@@ -1,4 +1,4 @@
-"""Processus indépendant pour l'overlay PC (affichage média et calibration visuelle).
+"""Processus indépendant pour l'overlay PC (effet glass flouté ajusté au média + calibration).
 
 Modes :
   1. Affichage : pc_overlay.py --type image|gif|video --file ... --width 380 --height 300 [--x X --y Y]
@@ -14,10 +14,13 @@ import argparse
 import json
 from pathlib import Path
 
-from PySide6 import QtCore, QtGui, QtMultimedia, QtMultimediaWidgets, QtWidgets
+from PySide6 import QtCore, QtGui, QtMultimedia, QtWidgets
 
 MIN_W, MIN_H = 220, 160
 MAX_W, MAX_H = 1400, 1000
+FRAME_PAD = 5
+HEADER_H = 22
+HEADER_GAP = 4
 
 
 def compute_corner_position(corner: str, width: int, height: int, margin: int = 20) -> tuple[int, int]:
@@ -34,8 +37,103 @@ def compute_corner_position(corner: str, width: int, height: int, margin: int = 
     return geo.right() - width - margin, geo.bottom() - height - margin
 
 
+def rounded_pixmap(pixmap: QtGui.QPixmap, radius: int = 12) -> QtGui.QPixmap:
+    """Arrondit proprement les coins d'une image ou frame vidéo avec antialiasing."""
+    if pixmap.isNull():
+        return pixmap
+    out = QtGui.QPixmap(pixmap.size())
+    out.fill(QtCore.Qt.GlobalColor.transparent)
+    painter = QtGui.QPainter(out)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+    path = QtGui.QPainterPath()
+    path.addRoundedRect(QtCore.QRectF(0, 0, pixmap.width(), pixmap.height()), radius, radius)
+    painter.setClipPath(path)
+    painter.drawPixmap(0, 0, pixmap)
+    painter.end()
+    return out
+
+
+def make_frosted_backdrop(source: QtGui.QPixmap, target_size: QtCore.QSize) -> QtGui.QPixmap:
+    """Crée un fond flouté effet verre dépoli en pur Qt (zéro dépendance externe)."""
+    if source.isNull() or target_size.width() <= 0 or target_size.height() <= 0:
+        return QtGui.QPixmap()
+    # Double passe de réduction/agrandissement lissé = flou gaussien rapide et fluide
+    small = source.scaled(
+        22,
+        22,
+        QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
+        QtCore.Qt.TransformationMode.SmoothTransformation,
+    )
+    mid = small.scaled(
+        48,
+        48,
+        QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
+        QtCore.Qt.TransformationMode.SmoothTransformation,
+    )
+    return mid.scaled(
+        target_size,
+        QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
+        QtCore.Qt.TransformationMode.SmoothTransformation,
+    )
+
+
+def add_soft_text_shadow(widget: QtWidgets.QWidget) -> None:
+    """Ajoute une ombre discrète sous le texte pour rester lisible sur tout fond."""
+    shadow = QtWidgets.QGraphicsDropShadowEffect(widget)
+    shadow.setBlurRadius(8)
+    shadow.setOffset(0, 1)
+    shadow.setColor(QtGui.QColor(0, 0, 0, 215))
+    widget.setGraphicsEffect(shadow)
+
+
+class FrostedGlassCard(QtWidgets.QWidget):
+    """Cadre arrondi effet blur/glass ultra-discret sans contour blanc marqué."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None, radius: int = 16) -> None:
+        super().__init__(parent)
+        self._radius = radius
+        self._backdrop = QtGui.QPixmap()
+
+    def set_backdrop_source(self, pixmap: QtGui.QPixmap) -> None:
+        if not pixmap.isNull() and self.width() > 0 and self.height() > 0:
+            self._backdrop = make_frosted_backdrop(pixmap, self.size())
+            self.update()
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+
+        rect = QtCore.QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(rect, self._radius, self._radius)
+        painter.setClipPath(path)
+
+        # 1. Effet verre flouté translucide basé sur les teintes du média
+        if not self._backdrop.isNull():
+            painter.setOpacity(0.46)
+            painter.drawPixmap(self.rect(), self._backdrop)
+            painter.setOpacity(1.0)
+
+        # 2. Très léger voile glass (quasi transparent, sans teinte noire)
+        grad = QtGui.QLinearGradient(0, 0, 0, self.height())
+        grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 34))
+        grad.setColorAt(0.25, QtGui.QColor(255, 255, 255, 14))
+        grad.setColorAt(1.0, QtGui.QColor(255, 255, 255, 10))
+        painter.fillPath(path, grad)
+
+        # 3. Micro-reflet ultra-discret (quasi invisible sur les bords gauche/haut/bas)
+        pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 28), 1.0)
+        painter.setClipping(False)
+        painter.setPen(pen)
+        painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        painter.drawPath(path)
+        painter.end()
+
+
 class PcOverlayWindow(QtWidgets.QWidget):
-    """Petite fenêtre flottante style TvOverlay à taille et position calibrables."""
+    """Overlay PC effet glass flouté, ajusté exactement aux proportions du média."""
 
     def __init__(
         self,
@@ -64,169 +162,200 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
         super().__init__(None, flags)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        self.setObjectName("PcOverlay")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle("ScreenPop Overlay")
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(
-            """
-            QWidget#PcOverlay {
-                background-color: #1b1d22;
-                border: 2px solid #5865f2;
-                border-radius: 12px;
-            }
-            QLabel#OverlayBadge {
-                background-color: #5865f2;
-                color: #ffffff;
-                border-radius: 14px;
-                font-size: 13px;
-                font-weight: 700;
-            }
-            QLabel#OverlayAuthor {
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 700;
-            }
-            QLabel#OverlaySource {
-                color: #949ba4;
-                font-size: 11px;
-            }
-            QLabel#OverlayClose {
-                color: #949ba4;
-                font-size: 16px;
-                font-weight: 700;
-                padding: 0px 4px;
-            }
-            QLabel#OverlayCaption {
-                color: #dbdee1;
-                font-size: 12px;
-            }
-            """
-        )
 
-        card_w = max(MIN_W, min(MAX_W, width))
-        card_h = max(MIN_H, min(MAX_H, height))
-        self.setFixedSize(card_w, card_h)
+        self._max_box_w = max(MIN_W, min(MAX_W, width))
+        self._max_box_h = max(MIN_H, min(MAX_H, height))
+        self._corner = corner
+        self._calib_x = pos_x
+        self._calib_y = pos_y
+        self._has_caption = bool(caption.strip())
+        self._caption_h = 22 if self._has_caption else 0
+
+        self._max_media_w = max(120, self._max_box_w - FRAME_PAD * 2)
+        self._max_media_h = max(
+            80,
+            self._max_box_h - FRAME_PAD * 2 - HEADER_H - HEADER_GAP - self._caption_h,
+        )
+        self._fitted_media_w = self._max_media_w
+        self._fitted_media_h = self._max_media_h
+        self._video_fitted = False
 
         self._file_path = file_path
         self._delete_file = delete_file
         self._movie: QtGui.QMovie | None = None
         self._player: QtMultimedia.QMediaPlayer | None = None
         self._audio_output: QtMultimedia.QAudioOutput | None = None
+        self._video_sink: QtMultimedia.QVideoSink | None = None
 
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(8)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        # En-tête compact style TvOverlay
-        header_widget = QtWidgets.QWidget(self)
-        header_widget.setFixedHeight(32)
-        header_row = QtWidgets.QHBoxLayout(header_widget)
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(8)
+        self._card = FrostedGlassCard(self, radius=16)
+        outer.addWidget(self._card)
 
+        layout = QtWidgets.QVBoxLayout(self._card)
+        layout.setContentsMargins(FRAME_PAD, FRAME_PAD, FRAME_PAD, FRAME_PAD)
+        layout.setSpacing(HEADER_GAP)
+
+        # Pseudo centré tout en haut au milieu de la fenêtre
         author_text = author.strip() or "Discord"
-        badge_label = QtWidgets.QLabel(author_text[0].upper())
-        badge_label.setObjectName("OverlayBadge")
-        badge_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        badge_label.setFixedSize(28, 28)
-
-        text_col = QtWidgets.QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(0)
-
-        author_label = QtWidgets.QLabel(author_text)
-        author_label.setObjectName("OverlayAuthor")
-        kind_label = "Vidéo" if media_type == "video" else "GIF" if media_type == "gif" else "Photo"
-        source_label = QtWidgets.QLabel(f"Discord • {kind_label}")
-        source_label.setObjectName("OverlaySource")
-        text_col.addWidget(author_label)
-        text_col.addWidget(source_label)
-
-        close_label = QtWidgets.QLabel("×")
-        close_label.setObjectName("OverlayClose")
-        close_label.setAlignment(
-            QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignRight
+        self._author_label = QtWidgets.QLabel(author_text, self._card)
+        self._author_label.setStyleSheet(
+            "color: #ffffff; font-size: 12.5px; font-weight: 700; background: transparent; padding: 0px 4px;"
         )
+        self._author_label.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignVCenter
+        )
+        self._author_label.setFixedHeight(HEADER_H)
+        add_soft_text_shadow(self._author_label)
+        layout.addWidget(self._author_label)
 
-        header_row.addWidget(badge_label)
-        header_row.addLayout(text_col, stretch=1)
-        header_row.addWidget(close_label)
-        layout.addWidget(header_widget)
+        self._caption_label: QtWidgets.QLabel | None = None
+        if self._has_caption:
+            cap = QtWidgets.QLabel(caption.strip(), self._card)
+            cap.setStyleSheet(
+                "color: rgba(255, 255, 255, 235); font-size: 11px; font-weight: 500; background: transparent; padding: 0px 4px;"
+            )
+            cap.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
+            cap.setWordWrap(True)
+            cap.setMaximumHeight(self._caption_h)
+            add_soft_text_shadow(cap)
+            layout.addWidget(cap)
+            self._caption_label = cap
 
-        caption_extra_h = 0
-        if caption.strip():
-            caption_label = QtWidgets.QLabel(caption.strip())
-            caption_label.setObjectName("OverlayCaption")
-            caption_label.setWordWrap(True)
-            caption_label.setMaximumHeight(36)
-            layout.addWidget(caption_label)
-            caption_extra_h = 28
-
-        inner_w = max(120, card_w - 20)
-        inner_h = max(80, card_h - 20 - 32 - 8 - caption_extra_h)
+        self._media_label = QtWidgets.QLabel(self._card)
+        self._media_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._media_label.setStyleSheet("background: transparent;")
+        layout.addWidget(self._media_label, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
 
         if media_type == "video":
-            video_widget = QtMultimediaWidgets.QVideoWidget(self)
-            video_widget.setFixedSize(inner_w, inner_h)
-            layout.addWidget(video_widget, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-
-            self._audio_output = QtMultimedia.QAudioOutput(self)
-            self._audio_output.setMuted(not play_sound)
-            self._audio_output.setVolume(0.85 if play_sound else 0.0)
-
-            self._player = QtMultimedia.QMediaPlayer(self)
-            self._player.setAudioOutput(self._audio_output)
-            self._player.setVideoOutput(video_widget)
-            self._player.setLoops(QtMultimedia.QMediaPlayer.Loops.Infinite)
-            self._player.setSource(QtCore.QUrl.fromLocalFile(str(file_path)))
-            self._player.play()
+            self._fit_window_to_media(self._max_media_w, int(self._max_media_w * 9 / 16))
+            self._setup_video(file_path, play_sound)
         elif media_type == "gif":
-            image_label = QtWidgets.QLabel(self)
-            image_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            image_label.setStyleSheet("background-color: #111214; border-radius: 8px;")
-            image_label.setFixedSize(inner_w, inner_h)
-
-            movie = QtGui.QMovie(str(file_path))
-            movie.jumpToFrame(0)
-            frame_size = movie.currentPixmap().size()
-            if frame_size.isValid() and frame_size.width() > 0 and frame_size.height() > 0:
-                scaled = frame_size.scaled(
-                    inner_w, inner_h, QtCore.Qt.AspectRatioMode.KeepAspectRatio
-                )
-                movie.setScaledSize(scaled)
-            image_label.setMovie(movie)
-            layout.addWidget(image_label, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-            self._movie = movie
-            movie.start()
+            self._setup_gif(file_path)
         else:
-            image_label = QtWidgets.QLabel(self)
-            image_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            image_label.setStyleSheet("background-color: #111214; border-radius: 8px;")
-            image_label.setFixedSize(inner_w, inner_h)
-
-            pixmap = QtGui.QPixmap(str(file_path))
-            if not pixmap.isNull():
-                scaled_pm = pixmap.scaled(
-                    inner_w,
-                    inner_h,
-                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                    QtCore.Qt.TransformationMode.SmoothTransformation,
-                )
-                image_label.setPixmap(scaled_pm)
-            else:
-                image_label.setText("Impossible de charger l'image")
-            layout.addWidget(image_label, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-
-        if pos_x is not None and pos_y is not None:
-            self.move(pos_x, pos_y)
-        else:
-            x, y = compute_corner_position(corner, card_w, card_h)
-            self.move(x, y)
+            self._setup_image(file_path)
 
         self._hide_timer = QtCore.QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.dismiss)
         self._hide_timer.start(max(1, duration) * 1000)
+
+    def _fit_window_to_media(self, raw_w: int, raw_h: int) -> tuple[int, int]:
+        """Adapte exactement la fenêtre glass à la taille du média (dans la limite calibrée)."""
+        if raw_w <= 0 or raw_h <= 0:
+            scaled_w, scaled_h = self._max_media_w, self._max_media_h
+        else:
+            scaled = QtCore.QSize(raw_w, raw_h).scaled(
+                self._max_media_w,
+                self._max_media_h,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+            )
+            scaled_w, scaled_h = max(80, scaled.width()), max(60, scaled.height())
+
+        self._fitted_media_w = scaled_w
+        self._fitted_media_h = scaled_h
+        self._media_label.setFixedSize(scaled_w, scaled_h)
+
+        # Largeur minimale discrète uniquement pour ne pas couper un pseudo très long
+        min_text_w = min(self._max_box_w, self._author_label.sizeHint().width() + FRAME_PAD * 2 + 12)
+        card_w = max(scaled_w + FRAME_PAD * 2, min_text_w)
+        card_h = scaled_h + FRAME_PAD * 2 + HEADER_H + HEADER_GAP + self._caption_h
+
+        self._card.setFixedSize(card_w, card_h)
+        self.setFixedSize(card_w, card_h)
+
+        if self._calib_x is not None and self._calib_y is not None:
+            # Centre la fenêtre ajustée à l'intérieur du cadre calibré
+            x = self._calib_x + (self._max_box_w - card_w) // 2
+            y = self._calib_y + (self._max_box_h - card_h) // 2
+            self.move(x, y)
+        else:
+            x, y = compute_corner_position(self._corner, card_w, card_h)
+            self.move(x, y)
+
+        return scaled_w, scaled_h
+
+    def _setup_image(self, file_path: Path) -> None:
+        pixmap = QtGui.QPixmap(str(file_path))
+        if not pixmap.isNull():
+            w, h = self._fit_window_to_media(pixmap.width(), pixmap.height())
+            scaled = pixmap.scaled(
+                w,
+                h,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
+            )
+            self._card.set_backdrop_source(scaled)
+            self._media_label.setPixmap(rounded_pixmap(scaled, radius=12))
+        else:
+            self._fit_window_to_media(260, 140)
+            self._media_label.setText("Impossible de charger l'image")
+
+    def _setup_gif(self, file_path: Path) -> None:
+        movie = QtGui.QMovie(str(file_path))
+        movie.jumpToFrame(0)
+        first = movie.currentPixmap()
+        if not first.isNull():
+            self._fit_window_to_media(first.width(), first.height())
+            self._card.set_backdrop_source(first)
+        else:
+            self._fit_window_to_media(self._max_media_w, self._max_media_h)
+
+        def on_frame(_: int) -> None:
+            pm = movie.currentPixmap()
+            if pm.isNull():
+                return
+            scaled = pm.scaled(
+                self._fitted_media_w,
+                self._fitted_media_h,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
+            )
+            self._media_label.setPixmap(rounded_pixmap(scaled, radius=12))
+
+        movie.frameChanged.connect(on_frame)
+        self._movie = movie
+        movie.start()
+        on_frame(0)
+
+    def _setup_video(self, file_path: Path, play_sound: bool) -> None:
+        self._audio_output = QtMultimedia.QAudioOutput(self)
+        self._audio_output.setMuted(not play_sound)
+        self._audio_output.setVolume(0.85 if play_sound else 0.0)
+
+        self._video_sink = QtMultimedia.QVideoSink(self)
+        self._video_sink.videoFrameChanged.connect(self._on_video_frame)
+
+        self._player = QtMultimedia.QMediaPlayer(self)
+        self._player.setAudioOutput(self._audio_output)
+        self._player.setVideoSink(self._video_sink)
+        self._player.setLoops(QtMultimedia.QMediaPlayer.Loops.Infinite)
+        self._player.setSource(QtCore.QUrl.fromLocalFile(str(file_path)))
+        self._player.play()
+
+    def _on_video_frame(self, frame: QtMultimedia.QVideoFrame) -> None:
+        if not frame.isValid():
+            return
+        img = frame.toImage()
+        if img.isNull():
+            return
+        pm_raw = QtGui.QPixmap.fromImage(img)
+        if not self._video_fitted:
+            self._video_fitted = True
+            self._fit_window_to_media(pm_raw.width(), pm_raw.height())
+            self._card.set_backdrop_source(pm_raw)
+        scaled = pm_raw.scaled(
+            self._fitted_media_w,
+            self._fitted_media_h,
+            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+            QtCore.Qt.TransformationMode.SmoothTransformation,
+        )
+        self._media_label.setPixmap(rounded_pixmap(scaled, radius=12))
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         self.dismiss()
@@ -251,7 +380,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
 
 class CalibrationWindow(QtWidgets.QWidget):
-    """Fenêtre interactive pour déplacer et redimensionner librement l'overlay PC."""
+    """Fenêtre interactive effet glass pour calibrer la zone max et la position de l'overlay PC."""
 
     RESIZE_MARGIN = 16
 
@@ -269,75 +398,89 @@ class CalibrationWindow(QtWidgets.QWidget):
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
         )
         super().__init__(None, flags)
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._result_file = result_file
-        self.setObjectName("CalibOverlay")
-        self.setWindowTitle("Calibration Overlay PC")
+        self.setWindowTitle("Calibration ScreenPop")
         self.setMinimumSize(MIN_W, MIN_H)
         self.setMaximumSize(MAX_W, MAX_H)
         self.setMouseTracking(True)
-        self.setStyleSheet(
-            """
-            QWidget#CalibOverlay {
-                background-color: #1b1d22;
-                border: 2px dashed #5865f2;
-                border-radius: 12px;
-            }
-            QFrame#PreviewZone {
-                background-color: #111214;
-                border: 1px dashed #4e5058;
-                border-radius: 8px;
-            }
-            QLabel#CalibTitle {
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: 700;
-            }
-            QLabel#CalibInfo {
-                color: #dbdee1;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QLabel#CalibHint {
-                color: #949ba4;
-                font-size: 11px;
-            }
-            QPushButton {
-                background-color: #383a40;
-                color: #ffffff;
-                border: none;
-                border-radius: 6px;
-                padding: 5px 10px;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton:hover {
-                background-color: #464950;
-            }
-            QPushButton#SaveBtn {
-                background-color: #23a55a;
-            }
-            QPushButton#SaveBtn:hover {
-                background-color: #1f9350;
-            }
-            """
-        )
 
         self._drag_mode: str | None = None
         self._drag_start_global = QtCore.QPoint()
         self._start_geo = QtCore.QRect()
 
-        layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(10, 10, 10, 8)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        card = QtWidgets.QFrame(self)
+        card.setObjectName("CalibCard")
+        card.setStyleSheet(
+            """
+            QFrame#CalibCard {
+                background-color: qlineargradient(
+                    x1: 0, y1: 0, x2: 0, y2: 1,
+                    stop: 0 rgba(255, 255, 255, 52),
+                    stop: 1 rgba(255, 255, 255, 20)
+                );
+                border: 1px dashed rgba(255, 255, 255, 110);
+                border-radius: 16px;
+            }
+            QFrame#PreviewZone {
+                background-color: rgba(0, 0, 0, 35);
+                border: 1px dashed rgba(255, 255, 255, 55);
+                border-radius: 12px;
+            }
+            QLabel#CalibTitle {
+                color: #ffffff;
+                font-size: 12.5px;
+                font-weight: 700;
+                background: transparent;
+            }
+            QLabel#CalibInfo {
+                color: #ffffff;
+                font-size: 12px;
+                font-weight: 700;
+                background: transparent;
+            }
+            QLabel#CalibHint {
+                color: rgba(255, 255, 255, 220);
+                font-size: 11px;
+                background: transparent;
+            }
+            QPushButton {
+                background-color: rgba(20, 22, 28, 145);
+                color: #ffffff;
+                border: 1px solid rgba(255, 255, 255, 65);
+                border-radius: 8px;
+                padding: 5px 10px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover {
+                background-color: rgba(35, 38, 48, 185);
+            }
+            QPushButton#SaveBtn {
+                background-color: rgba(35, 165, 90, 225);
+                border: 1px solid rgba(255, 255, 255, 60);
+            }
+            QPushButton#SaveBtn:hover {
+                background-color: rgba(31, 147, 80, 245);
+            }
+            """
+        )
+        outer.addWidget(card)
+
+        layout = QtWidgets.QVBoxLayout(card)
+        layout.setContentsMargins(8, 6, 8, 8)
         layout.setSpacing(6)
 
-        header = QtWidgets.QHBoxLayout()
-        title = QtWidgets.QLabel("📐 Calibration de l'overlay PC")
+        title = QtWidgets.QLabel("Pseudo (zone max)", card)
         title.setObjectName("CalibTitle")
-        header.addWidget(title)
-        header.addStretch()
-        layout.addLayout(header)
+        title.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
+        add_soft_text_shadow(title)
+        layout.addWidget(title)
 
-        preview = QtWidgets.QFrame(self)
+        preview = QtWidgets.QFrame(card)
         preview.setObjectName("PreviewZone")
         preview_layout = QtWidgets.QVBoxLayout(preview)
         preview_layout.setContentsMargins(8, 8, 8, 8)
@@ -347,14 +490,16 @@ class CalibrationWindow(QtWidgets.QWidget):
         self._info_label = QtWidgets.QLabel("")
         self._info_label.setObjectName("CalibInfo")
         self._info_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        add_soft_text_shadow(self._info_label)
 
         hint_label = QtWidgets.QLabel(
             "Glisse pour déplacer • Tire les bords / le coin ◢ pour redimensionner\n"
-            "(Flèches clavier = ajustement fin • Entrée = valider)"
+            "L'overlay s'ajustera exactement aux proportions de chaque photo/vidéo"
         )
         hint_label.setObjectName("CalibHint")
         hint_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         hint_label.setWordWrap(True)
+        add_soft_text_shadow(hint_label)
 
         preview_layout.addWidget(self._info_label)
         preview_layout.addWidget(hint_label)
@@ -377,14 +522,16 @@ class CalibrationWindow(QtWidgets.QWidget):
         cancel_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self._cancel)
 
-        grip = QtWidgets.QSizeGrip(self)
+        grip = QtWidgets.QSizeGrip(card)
         grip.setFixedSize(16, 16)
 
         btn_row.addWidget(save_btn)
         btn_row.addWidget(auto_btn)
         btn_row.addWidget(cancel_btn)
         btn_row.addStretch()
-        btn_row.addWidget(grip, alignment=QtCore.Qt.AlignmentFlag.AlignBottom | QtCore.Qt.AlignmentFlag.AlignRight)
+        btn_row.addWidget(
+            grip, alignment=QtCore.Qt.AlignmentFlag.AlignBottom | QtCore.Qt.AlignmentFlag.AlignRight
+        )
         layout.addLayout(btn_row)
 
         init_w = max(MIN_W, min(MAX_W, width))
@@ -401,7 +548,7 @@ class CalibrationWindow(QtWidgets.QWidget):
 
     def _refresh_info(self) -> None:
         self._info_label.setText(
-            f"Taille : {self.width()} × {self.height()} px   •   Position : ({self.x()}, {self.y()})"
+            f"Zone max : {self.width()} × {self.height()} px   •   Position : ({self.x()}, {self.y()})"
         )
 
     def _hit_test(self, pos: QtCore.QPoint) -> str:

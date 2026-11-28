@@ -193,6 +193,8 @@ class FrostedGlassCard(QtWidgets.QWidget):
 class PcOverlayWindow(QtWidgets.QWidget):
     """Overlay PC effet glass flouté, ajusté exactement aux proportions du média."""
 
+    _control_cmd = QtCore.Signal(str)
+
     def __init__(
         self,
         media_type: str,
@@ -206,6 +208,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
         pos_x: int | None,
         pos_y: int | None,
         play_sound: bool,
+        volume: int,
         delete_file: bool,
     ) -> None:
         flags = (
@@ -243,10 +246,13 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
         self._file_path = file_path
         self._delete_file = delete_file
+        self._volume = max(0, min(100, volume))
+        self._sound_enabled = play_sound
         self._movie: QtGui.QMovie | None = None
         self._player: QtMultimedia.QMediaPlayer | None = None
         self._audio_output: QtMultimedia.QAudioOutput | None = None
         self._video_sink: QtMultimedia.QVideoSink | None = None
+        self._control_cmd.connect(self._apply_control_command)
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -259,7 +265,15 @@ class PcOverlayWindow(QtWidgets.QWidget):
         layout.setContentsMargins(FRAME_PAD, FRAME_PAD, FRAME_PAD, FRAME_PAD)
         layout.setSpacing(HEADER_GAP)
 
-        # Pseudo centré tout en haut au milieu de la fenêtre
+        # En-tête : espaceur gauche 22px + pseudo centré + bouton fermer ✕ discret à droite
+        header_row = QtWidgets.QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(4)
+
+        left_spacer = QtWidgets.QWidget(self._card)
+        left_spacer.setFixedSize(22, HEADER_H)
+        left_spacer.setStyleSheet("background: transparent;")
+
         author_text = author.strip() or "Discord"
         self._author_label = QtWidgets.QLabel(author_text, self._card)
         self._author_label.setStyleSheet(
@@ -270,7 +284,35 @@ class PcOverlayWindow(QtWidgets.QWidget):
         )
         self._author_label.setFixedHeight(HEADER_H)
         add_soft_text_shadow(self._author_label)
-        layout.addWidget(self._author_label)
+
+        close_btn = QtWidgets.QPushButton("✕", self._card)
+        close_btn.setFixedSize(22, 22)
+        close_btn.setToolTip("Fermer")
+        close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: rgba(0, 0, 0, 55);
+                color: rgba(255, 255, 255, 200);
+                border: 1px solid rgba(255, 255, 255, 35);
+                border-radius: 11px;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 0px;
+            }
+            QPushButton:hover {
+                background-color: rgba(218, 55, 60, 220);
+                color: #ffffff;
+                border: 1px solid rgba(255, 255, 255, 90);
+            }
+            """
+        )
+        close_btn.clicked.connect(self.dismiss)
+
+        header_row.addWidget(left_spacer)
+        header_row.addWidget(self._author_label, stretch=1)
+        header_row.addWidget(close_btn)
+        layout.addLayout(header_row)
 
         self._caption_label: QtWidgets.QLabel | None = None
         if self._has_caption:
@@ -292,7 +334,11 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
         if media_type == "video":
             self._fit_window_to_media(self._max_media_w, int(self._max_media_w * 9 / 16))
-            self._setup_video(file_path, play_sound)
+            self._setup_video(file_path, play_sound=play_sound, loop=(duration > 0))
+            self._start_stdin_listener()
+        elif media_type == "gifv":
+            self._fit_window_to_media(self._max_media_w, int(self._max_media_w * 9 / 16))
+            self._setup_video(file_path, play_sound=False, loop=True)
         elif media_type == "gif":
             self._setup_gif(file_path)
         else:
@@ -301,7 +347,11 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self._hide_timer = QtCore.QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.dismiss)
-        self._hide_timer.start(max(1, duration) * 1000)
+        if media_type == "video" and duration <= 0:
+            # Les vidéos jouent leur durée naturelle (filet de sécurité 10 min)
+            self._hide_timer.start(600 * 1000)
+        else:
+            self._hide_timer.start(max(1, duration) * 1000)
 
     def _fit_window_to_media(self, raw_w: int, raw_h: int) -> tuple[int, int]:
         """Adapte exactement la fenêtre glass à la taille du média (dans la limite calibrée)."""
@@ -319,8 +369,8 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self._fitted_media_h = scaled_h
         self._media_label.setFixedSize(scaled_w, scaled_h)
 
-        # Largeur minimale discrète uniquement pour ne pas couper un pseudo très long
-        min_text_w = min(self._max_box_w, self._author_label.sizeHint().width() + FRAME_PAD * 2 + 12)
+        # Largeur minimale discrète uniquement pour ne pas couper un pseudo + bouton fermer
+        min_text_w = min(self._max_box_w, self._author_label.sizeHint().width() + FRAME_PAD * 2 + 60)
         card_w = max(scaled_w + FRAME_PAD * 2, min_text_w)
         card_h = scaled_h + FRAME_PAD * 2 + HEADER_H + HEADER_GAP + self._caption_h
 
@@ -381,10 +431,10 @@ class PcOverlayWindow(QtWidgets.QWidget):
         movie.start()
         on_frame(0)
 
-    def _setup_video(self, file_path: Path, play_sound: bool) -> None:
+    def _setup_video(self, file_path: Path, play_sound: bool, loop: bool = False) -> None:
         self._audio_output = QtMultimedia.QAudioOutput(self)
-        self._audio_output.setMuted(not play_sound)
-        self._audio_output.setVolume(0.85 if play_sound else 0.0)
+        self._sound_enabled = play_sound
+        self._apply_audio_state()
 
         self._video_sink = QtMultimedia.QVideoSink(self)
         self._video_sink.videoFrameChanged.connect(self._on_video_frame)
@@ -392,9 +442,76 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self._player = QtMultimedia.QMediaPlayer(self)
         self._player.setAudioOutput(self._audio_output)
         self._player.setVideoSink(self._video_sink)
-        self._player.setLoops(QtMultimedia.QMediaPlayer.Loops.Infinite)
+        self._player.setLoops(
+            QtMultimedia.QMediaPlayer.Loops.Infinite if loop else 1
+        )
+        if not loop:
+            self._player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self._player.errorOccurred.connect(self._on_video_error)
         self._player.setSource(QtCore.QUrl.fromLocalFile(str(file_path)))
         self._player.play()
+
+    def _apply_audio_state(self) -> None:
+        if not self._audio_output:
+            return
+        muted = (not self._sound_enabled) or self._volume <= 0
+        self._audio_output.setMuted(muted)
+        self._audio_output.setVolume(0.0 if muted else self._volume / 100.0)
+
+    def _start_stdin_listener(self) -> None:
+        if sys.stdin is None:
+            return
+
+        def _reader() -> None:
+            try:
+                for line in sys.stdin:
+                    cmd = line.strip()
+                    if cmd:
+                        self._control_cmd.emit(cmd)
+            except Exception:
+                pass
+
+        threading.Thread(target=_reader, daemon=True).start()
+
+    def _apply_control_command(self, cmd: str) -> None:
+        parts = cmd.split()
+        if len(parts) != 2:
+            return
+        action, raw_val = parts[0], parts[1]
+        if action == "volume":
+            try:
+                self._volume = max(0, min(100, int(raw_val)))
+                self._apply_audio_state()
+            except ValueError:
+                pass
+        elif action == "sound":
+            self._sound_enabled = raw_val in ("1", "true", "on")
+            self._apply_audio_state()
+
+    def wheelEvent(self, event: QtGui.QWheelEvent) -> None:
+        if self._audio_output is not None:
+            delta = event.angleDelta().y()
+            step = 10 if delta > 0 else -10
+            self._volume = max(0, min(100, self._volume + step))
+            if self._volume > 0:
+                self._sound_enabled = True
+            self._apply_audio_state()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def _on_media_status_changed(self, status: QtMultimedia.QMediaPlayer.MediaStatus) -> None:
+        if status == QtMultimedia.QMediaPlayer.MediaStatus.EndOfMedia:
+            self.dismiss()
+
+    def _on_video_error(self, *args: object) -> None:
+        QtCore.QTimer.singleShot(1500, self.dismiss)
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        if event.key() == QtCore.Qt.Key.Key_Escape:
+            self.dismiss()
+            return
+        super().keyPressEvent(event)
 
     def _on_video_frame(self, frame: QtMultimedia.QVideoFrame) -> None:
         if not frame.isValid():
@@ -766,7 +883,7 @@ class CalibrationWindow(QtWidgets.QWidget):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--calibrate", action="store_true")
-    parser.add_argument("--type", choices=["image", "gif", "video"], default="image")
+    parser.add_argument("--type", choices=["image", "gif", "gifv", "video"], default="image")
     parser.add_argument("--file", default="")
     parser.add_argument("--author", default="")
     parser.add_argument("--caption", default="")
@@ -777,6 +894,7 @@ def main() -> None:
     parser.add_argument("--x", type=int, default=None)
     parser.add_argument("--y", type=int, default=None)
     parser.add_argument("--sound", action="store_true")
+    parser.add_argument("--volume", type=int, default=80)
     parser.add_argument("--delete-file", action="store_true")
     parser.add_argument("--result-file", default="")
     args = parser.parse_args()
@@ -810,6 +928,7 @@ def main() -> None:
         pos_x=args.x,
         pos_y=args.y,
         play_sound=args.sound,
+        volume=args.volume,
         delete_file=args.delete_file,
     )
     overlay.show()

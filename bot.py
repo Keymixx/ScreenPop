@@ -3,6 +3,7 @@ import base64
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -31,12 +32,11 @@ VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts", ".m3u8", ".m
 VALID_CORNERS = {"top_start", "top_end", "bottom_start", "bottom_end"}
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 Mo max pour la sécurité des clients
 MAX_PARALLEL_DOWNLOADS = 3  # Préchargement des médias en file pendant l'affichage du précédent
-# La TV doit répondre vite : sinon elle ne bloque plus l'affichage PC ni la file d'attente
 SHIELD_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3)
 SHIELD_RETRY_DELAY = 60.0  # Pause des envois TV après une TV injoignable (secondes)
 DISPLAY_GAP_SECONDS = 0.4  # Petit temps mort entre deux médias affichés
 
-MediaType = Literal["image", "gif", "video"]
+MediaType = Literal["image", "gif", "gifv", "video"]
 
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
@@ -58,9 +58,10 @@ class BotConfig:
     show_author: bool = True
     local_media_host: str = ""
     local_media_port: int = 8765
-    enable_shield: bool = True
+    enable_shield: bool = False
     enable_pc: bool = True
     pc_video_sound: bool = True
+    pc_video_volume: int = 80
     pc_overlay_width: int = 380
     pc_overlay_height: int = 300
     pc_overlay_x: int | None = None
@@ -137,9 +138,10 @@ def load_config_from_env(env_path: Path = ENV_FILE) -> BotConfig:
         show_author=_parse_bool(os.getenv("SHOW_AUTHOR"), True),
         local_media_host=os.getenv("LOCAL_MEDIA_HOST", "").strip(),
         local_media_port=_parse_int(os.getenv("LOCAL_MEDIA_PORT"), 8765),
-        enable_shield=_parse_bool(os.getenv("ENABLE_SHIELD"), True),
+        enable_shield=_parse_bool(os.getenv("ENABLE_SHIELD"), False),
         enable_pc=_parse_bool(os.getenv("ENABLE_PC"), True),
         pc_video_sound=_parse_bool(os.getenv("PC_VIDEO_SOUND"), True),
+        pc_video_volume=max(0, min(100, _parse_int(os.getenv("PC_VIDEO_VOLUME"), 80))),
         pc_overlay_width=max(220, min(1400, _parse_int(os.getenv("PC_OVERLAY_WIDTH"), 380))),
         pc_overlay_height=max(160, min(1000, _parse_int(os.getenv("PC_OVERLAY_HEIGHT"), 300))),
         pc_overlay_x=_parse_optional_int(os.getenv("PC_OVERLAY_X")),
@@ -164,6 +166,7 @@ def save_ui_settings_to_env(config: BotConfig, env_path: Path = ENV_FILE) -> Non
         "ENABLE_SHIELD": "true" if config.enable_shield else "false",
         "ENABLE_PC": "true" if config.enable_pc else "false",
         "PC_VIDEO_SOUND": "true" if config.pc_video_sound else "false",
+        "PC_VIDEO_VOLUME": str(config.pc_video_volume),
         "PC_OVERLAY_WIDTH": str(config.pc_overlay_width),
         "PC_OVERLAY_HEIGHT": str(config.pc_overlay_height),
         "PC_OVERLAY_X": "" if config.pc_overlay_x is None else str(config.pc_overlay_x),
@@ -257,13 +260,15 @@ class PcDisplayPayload:
     file_path: Path
     author: str
     caption: str
-    duration: int
+    duration: int  # 0 = jouer toute la durée naturelle de la vidéo
     corner: str
     play_sound: bool
+    volume: int = 80
     width: int = 380
     height: int = 300
     pos_x: int | None = None
     pos_y: int | None = None
+    done_callback: Callable[[], None] | None = None
 
 
 def _url_has_extension(url: str, extensions: tuple[str, ...]) -> bool:
@@ -291,7 +296,7 @@ def _guess_extension(url: str, media_type: MediaType, content_type: str | None =
             return mapping[ct]
     if media_type == "gif":
         return ".gif"
-    if media_type == "video":
+    if media_type in ("video", "gifv"):
         return ".mp4"
     return ".jpg"
 
@@ -344,7 +349,11 @@ def extract_media(message: discord.Message) -> list[tuple[MediaType, str]]:
         if embed.video and (embed.video.proxy_url or embed.video.url):
             raw_vid = embed.video.url or ""
             vid_url = embed.video.proxy_url or raw_vid
-            if embed.type == "gifv" or is_playable_video_url(raw_vid) or is_playable_video_url(vid_url):
+            if embed.type == "gifv":
+                # GIF Tenor/Giphy (MP4 court en boucle -> garde la durée des GIFs)
+                add("gifv", vid_url)
+                continue
+            if is_playable_video_url(raw_vid) or is_playable_video_url(vid_url):
                 add("video", vid_url)
                 continue
 
@@ -426,6 +435,35 @@ async def detect_ffmpeg_h264_encoder() -> str | None:
     return None
 
 
+async def probe_video_duration(file_path: Path) -> int | None:
+    """Mesure la durée réelle d'une vidéo en secondes via ffprobe (si disponible)."""
+    if not shutil.which("ffprobe") or not file_path.exists():
+        return None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(file_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **_subprocess_no_window_kwargs(),
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        raw = stdout.decode("utf-8", errors="ignore").strip()
+        if raw:
+            val = float(raw)
+            if val > 0:
+                return max(1, min(600, math.ceil(val)))
+    except Exception:
+        pass
+    return None
+
+
 class LocalMediaDeliverer:
     """Gère la file d'attente et l'affichage local (PC et/ou Android TV Shield).
 
@@ -478,8 +516,11 @@ class LocalMediaDeliverer:
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     async def enqueue(self, job: MediaJob) -> None:
-        if self.config.enable_pc and self._on_pc_display is not None and job.prefetch is None:
-            # Télécharge tout de suite, sans attendre que le média précédent ait fini de s'afficher
+        need_prefetch = (
+            (self.config.enable_pc and self._on_pc_display is not None)
+            or (self.config.enable_shield and job.media_type == "video")
+        )
+        if need_prefetch and job.prefetch is None:
             task = asyncio.create_task(self._prefetch_download(job))
             self._prefetch_tasks.add(task)
             task.add_done_callback(self._prefetch_tasks.discard)
@@ -496,7 +537,6 @@ class LocalMediaDeliverer:
         return await self._download_to_temp(job.media_url, job.media_type)
 
     async def _get_prefetched_file(self, job: MediaJob) -> Path | None:
-        """Fichier déjà préchargé pour le PC (réutilisé par la TV), sinon None."""
         if job.prefetch is None:
             return None
         try:
@@ -639,7 +679,7 @@ class LocalMediaDeliverer:
         return local_url, mp4_filename, mp4_path
 
     async def _send_to_shield(
-        self, job: MediaJob, duration: int
+        self, job: MediaJob, duration: int, downloaded_path: Path | None
     ) -> tuple[str, str | None, Path | None]:
         assert self.http_session is not None
         if not self.config.shield_ip:
@@ -649,11 +689,10 @@ class LocalMediaDeliverer:
         hosted_path: Path | None = None
         sent_as: str = job.media_type
 
-        if job.media_type == "video":
+        if job.media_type in ("video", "gifv"):
             payload_media_key = "video"
             payload_media_value = job.media_url
         elif job.media_type == "gif" and self.ffmpeg_encoder and self.web_runner:
-            downloaded_path = await self._get_prefetched_file(job)
             try:
                 local_url, hosted_key, hosted_path = await self._convert_gif_to_hosted_mp4(
                     job.media_url, duration, downloaded_path
@@ -668,9 +707,6 @@ class LocalMediaDeliverer:
                 sent_as = "image"
         else:
             payload_media_key = "image"
-            downloaded_path = (
-                await self._get_prefetched_file(job) if self.config.image_mode == "base64" else None
-            )
             payload_media_value = await self._prepare_image_field(job.media_url, downloaded_path)
 
         payload: dict[str, object] = {
@@ -704,26 +740,6 @@ class LocalMediaDeliverer:
         except discord.HTTPException:
             pass
 
-    async def _show_on_pc(self, job: MediaJob, duration: int) -> Path:
-        pc_file = await self._get_downloaded_file(job)
-        assert self._on_pc_display is not None
-        self._on_pc_display(
-            PcDisplayPayload(
-                media_type=job.media_type,
-                file_path=pc_file,
-                author=job.author if self.config.show_author else "",
-                caption=job.caption if self.config.show_author else "",
-                duration=duration,
-                corner=self.config.overlay_corner,
-                play_sound=self.config.pc_video_sound,
-                width=self.config.pc_overlay_width,
-                height=self.config.pc_overlay_height,
-                pos_x=self.config.pc_overlay_x,
-                pos_y=self.config.pc_overlay_y,
-            )
-        )
-        return pc_file
-
     async def _queue_worker(self) -> None:
         loop = asyncio.get_running_loop()
         while True:
@@ -739,26 +755,69 @@ class LocalMediaDeliverer:
                 if not use_shield and not use_pc:
                     continue
 
-                duration = (
-                    self.config.video_display_seconds
-                    if job.media_type in ("video", "gif")
-                    else self.config.display_seconds
-                )
+                is_real_video = job.media_type == "video"
+                # Photos & GIFs (y compris Tenor gifv) gardent DISPLAY_SECONDS ;
+                # les vraies vidéos jouent leur durée réelle.
+                probed_duration: int | None = None
+                if use_pc or (use_shield and is_real_video):
+                    try:
+                        pc_file = await self._get_downloaded_file(job)
+                        if is_real_video:
+                            probed_duration = await probe_video_duration(pc_file)
+                    except Exception as exc:
+                        if use_pc:
+                            self._emit_log(f"Erreur téléchargement média : {exc}", logging.ERROR)
+
+                if is_real_video:
+                    pc_duration = 0  # 0 = fin naturelle de la vidéo sur le PC
+                    tv_duration = probed_duration or max(10, self.config.video_display_seconds)
+                else:
+                    pc_duration = self.config.display_seconds
+                    tv_duration = self.config.display_seconds
 
                 pc_ok = False
                 shield_ok = False
                 shown_at: float | None = None
+                pc_done_event = asyncio.Event()
+
+                def on_pc_closed() -> None:
+                    if not loop.is_closed():
+                        loop.call_soon_threadsafe(pc_done_event.set)
 
                 # La TV est servie en parallèle : une TV lente/injoignable ne retarde plus le PC
                 if use_shield:
-                    shield_task = asyncio.create_task(self._send_to_shield(job, duration))
+                    shield_task = asyncio.create_task(
+                        self._send_to_shield(job, tv_duration, pc_file)
+                    )
 
-                if use_pc:
+                if use_pc and pc_file is not None:
                     try:
-                        pc_file = await self._show_on_pc(job, duration)
+                        assert self._on_pc_display is not None
+                        self._on_pc_display(
+                            PcDisplayPayload(
+                                media_type=job.media_type,
+                                file_path=pc_file,
+                                author=job.author if self.config.show_author else "",
+                                caption=job.caption if self.config.show_author else "",
+                                duration=pc_duration,
+                                corner=self.config.overlay_corner,
+                                play_sound=self.config.pc_video_sound,
+                                volume=self.config.pc_video_volume,
+                                width=self.config.pc_overlay_width,
+                                height=self.config.pc_overlay_height,
+                                pos_x=self.config.pc_overlay_x,
+                                pos_y=self.config.pc_overlay_y,
+                                done_callback=on_pc_closed,
+                            )
+                        )
                         pc_ok = True
                         shown_at = loop.time()
-                        self._emit_log(f"Affiché sur le PC ({job.media_type}, {duration}s)", logging.INFO)
+                        dur_txt = (
+                            f"{probed_duration}s" if (is_real_video and probed_duration)
+                            else "durée vidéo" if is_real_video
+                            else f"{pc_duration}s"
+                        )
+                        self._emit_log(f"Affiché sur le PC ({job.media_type}, {dur_txt})", logging.INFO)
                     except Exception as exc:
                         self._emit_log(f"Erreur affichage PC : {exc}", logging.ERROR)
 
@@ -768,17 +827,29 @@ class LocalMediaDeliverer:
                         shield_ok = True
                         if shown_at is None:
                             shown_at = loop.time()
-                        self._emit_log(f"Envoyé sur la TV ({sent_as}, {duration}s)", logging.INFO)
+                        self._emit_log(f"Envoyé sur la TV ({sent_as}, {tv_duration}s)", logging.INFO)
                     except Exception as exc:
                         self._handle_shield_error(exc)
 
                 if pc_ok or shield_ok:
-                    emoji = "🎬" if job.media_type in ("video", "gif") else "📺"
+                    emoji = "🎬" if job.media_type in ("video", "gif", "gifv") else "📺"
                     await self._safe_react(job.message, emoji)
-                    # Attend la fin de l'affichage en cours (le temps déjà passé est décompté)
-                    remaining = duration + DISPLAY_GAP_SECONDS - (loop.time() - (shown_at or loop.time()))
-                    if remaining > 0:
-                        await asyncio.sleep(remaining)
+                    if pc_ok:
+                        # Attend la fermeture réelle de l'overlay PC (fin de la vidéo ou clic sur ✕)
+                        max_wait = (
+                            (probed_duration + 15)
+                            if probed_duration
+                            else (600 if is_real_video else pc_duration + 5)
+                        )
+                        try:
+                            await asyncio.wait_for(pc_done_event.wait(), timeout=max_wait)
+                        except asyncio.TimeoutError:
+                            pass
+                        await asyncio.sleep(DISPLAY_GAP_SECONDS)
+                    else:
+                        remaining = tv_duration + DISPLAY_GAP_SECONDS - (loop.time() - (shown_at or loop.time()))
+                        if remaining > 0:
+                            await asyncio.sleep(remaining)
                 else:
                     await self._safe_react(job.message, "❌")
             finally:
@@ -1202,7 +1273,7 @@ class RelayClient:
                                 elif msg_type == "media":
                                     mtype = data.get("media_type")
                                     murl = str(data.get("url", ""))
-                                    if mtype in ("image", "gif", "video") and murl.startswith(
+                                    if mtype in ("image", "gif", "gifv", "video") and murl.startswith(
                                         ("http://", "https://")
                                     ):
                                         author = str(data.get("author", "Discord"))

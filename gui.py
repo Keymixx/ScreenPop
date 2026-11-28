@@ -127,6 +127,22 @@ QCheckBox {
     color: #dbdee1;
     spacing: 8px;
 }
+QSlider::groove:horizontal {
+    height: 6px;
+    background: #1e1f22;
+    border-radius: 3px;
+}
+QSlider::sub-page:horizontal {
+    background: #5865f2;
+    border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    background: #ffffff;
+    width: 14px;
+    height: 14px;
+    margin: -4px 0;
+    border-radius: 7px;
+}
 """
 
 
@@ -348,8 +364,24 @@ class MainWindow(QtWidgets.QMainWindow):
         pc_top.addStretch()
         pc_top.addWidget(self.pc_toggle)
 
-        self.pc_sound_check = QtWidgets.QCheckBox("🔊 Son sur les vidéos PC")
-        self.pc_sound_check.toggled.connect(self._on_settings_changed)
+        sound_row = QtWidgets.QHBoxLayout()
+        sound_row.setSpacing(8)
+        self.pc_sound_check = QtWidgets.QCheckBox("🔊 Son")
+        self.pc_sound_check.toggled.connect(self._on_audio_changed)
+
+        self.pc_vol_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.pc_vol_slider.setRange(0, 100)
+        self.pc_vol_slider.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.pc_vol_slider.valueChanged.connect(self._on_audio_changed)
+
+        self.pc_vol_label = QtWidgets.QLabel("80 %")
+        self.pc_vol_label.setProperty("class", "Hint")
+        self.pc_vol_label.setFixedWidth(38)
+        self.pc_vol_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+
+        sound_row.addWidget(self.pc_sound_check)
+        sound_row.addWidget(self.pc_vol_slider, stretch=1)
+        sound_row.addWidget(self.pc_vol_label)
 
         size_row = QtWidgets.QHBoxLayout()
         size_row.setSpacing(6)
@@ -396,7 +428,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.pc_calib_label.setProperty("class", "Hint")
 
         pc_layout.addLayout(pc_top)
-        pc_layout.addWidget(self.pc_sound_check)
+        pc_layout.addLayout(sound_row)
         pc_layout.addLayout(size_row)
         pc_layout.addLayout(calib_row)
         pc_layout.addWidget(self.pc_calib_label)
@@ -418,15 +450,13 @@ class MainWindow(QtWidgets.QMainWindow):
         row1 = QtWidgets.QHBoxLayout()
         row1.setSpacing(8)
 
-        lbl_photo = QtWidgets.QLabel("Photo (s) :")
+        lbl_photo = QtWidgets.QLabel("Photo / GIF (s) :")
         self.photo_sec_spin = QtWidgets.QSpinBox()
         self.photo_sec_spin.setRange(1, 60)
         self.photo_sec_spin.valueChanged.connect(self._on_settings_changed)
 
-        lbl_video = QtWidgets.QLabel("Vidéo / GIF (s) :")
-        self.video_sec_spin = QtWidgets.QSpinBox()
-        self.video_sec_spin.setRange(1, 120)
-        self.video_sec_spin.valueChanged.connect(self._on_settings_changed)
+        lbl_vid_hint = QtWidgets.QLabel("Vidéos : durée réelle")
+        lbl_vid_hint.setProperty("class", "Hint")
 
         lbl_corner = QtWidgets.QLabel("Coin :")
         self.corner_combo = QtWidgets.QComboBox()
@@ -437,10 +467,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         row1.addWidget(lbl_photo)
         row1.addWidget(self.photo_sec_spin)
-        row1.addSpacing(6)
-        row1.addWidget(lbl_video)
-        row1.addWidget(self.video_sec_spin)
-        row1.addSpacing(6)
+        row1.addSpacing(8)
+        row1.addWidget(lbl_vid_hint)
+        row1.addSpacing(8)
         row1.addWidget(lbl_corner)
         row1.addWidget(self.corner_combo, stretch=1)
 
@@ -450,9 +479,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.test_img_btn.clicked.connect(lambda: self._run_test("image"))
         self.test_vid_btn = QtWidgets.QPushButton("🎬 Tester Vidéo")
         self.test_vid_btn.clicked.connect(lambda: self._run_test("video"))
+        self.close_overlay_btn = QtWidgets.QPushButton("⏹ Fermer l'overlay")
+        self.close_overlay_btn.clicked.connect(self._manual_close_overlay)
         row2.addWidget(self.test_img_btn)
         row2.addWidget(self.test_vid_btn)
         row2.addStretch()
+        row2.addWidget(self.close_overlay_btn)
 
         settings_layout.addLayout(row1)
         settings_layout.addLayout(row2)
@@ -489,10 +521,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.shield_ip_edit,
             self.pc_toggle,
             self.pc_sound_check,
+            self.pc_vol_slider,
             self.pc_w_spin,
             self.pc_h_spin,
             self.photo_sec_spin,
-            self.video_sec_spin,
             self.corner_combo,
             self.client_url_edit,
             self.client_pw_edit,
@@ -504,10 +536,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.shield_ip_edit.setText(self.config.shield_ip)
         self.pc_toggle.setChecked(self.config.enable_pc)
         self.pc_sound_check.setChecked(self.config.pc_video_sound)
+        self.pc_vol_slider.setValue(self.config.pc_video_volume)
+        self._refresh_volume_ui()
         self.pc_w_spin.setValue(self.config.pc_overlay_width)
         self.pc_h_spin.setValue(self.config.pc_overlay_height)
         self.photo_sec_spin.setValue(self.config.display_seconds)
-        self.video_sec_spin.setValue(self.config.video_display_seconds)
         idx = self.corner_combo.findData(self.config.overlay_corner)
         self.corner_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.client_url_edit.setText(self.config.client_server_url)
@@ -537,15 +570,39 @@ class MainWindow(QtWidgets.QMainWindow):
             pos_txt = "Position : Coin auto"
         self.pc_calib_label.setText(pos_txt)
 
+    def _refresh_volume_ui(self) -> None:
+        vol = self.pc_vol_slider.value()
+        sound_on = self.pc_sound_check.isChecked()
+        self.pc_vol_slider.setEnabled(sound_on)
+        self.pc_vol_label.setText(f"{vol} %" if sound_on else "Muet")
+        icon = "🔇" if (not sound_on or vol == 0) else "🔉" if vol < 50 else "🔊"
+        self.pc_sound_check.setText(f"{icon} Son")
+
+    def _send_live_overlay_cmd(self, command: str) -> None:
+        proc = self._overlay_proc
+        if proc and proc.poll() is None and proc.stdin:
+            try:
+                proc.stdin.write((command + "\n").encode("utf-8"))
+                proc.stdin.flush()
+            except OSError:
+                pass
+
+    def _on_audio_changed(self) -> None:
+        self._refresh_volume_ui()
+        self._on_settings_changed()
+        # Applique le volume / muet en temps réel si une vidéo est déjà en cours !
+        self._send_live_overlay_cmd(f"sound {1 if self.config.pc_video_sound else 0}")
+        self._send_live_overlay_cmd(f"volume {self.config.pc_video_volume}")
+
     def _on_settings_changed(self) -> None:
         self.config.enable_shield = self.shield_toggle.isChecked()
         self.config.shield_ip = self.shield_ip_edit.text().strip()
         self.config.enable_pc = self.pc_toggle.isChecked()
         self.config.pc_video_sound = self.pc_sound_check.isChecked()
+        self.config.pc_video_volume = self.pc_vol_slider.value()
         self.config.pc_overlay_width = self.pc_w_spin.value()
         self.config.pc_overlay_height = self.pc_h_spin.value()
         self.config.display_seconds = self.photo_sec_spin.value()
-        self.config.video_display_seconds = self.video_sec_spin.value()
         self.config.overlay_corner = str(self.corner_combo.currentData())
         self.config.client_server_url = self.client_url_edit.text().strip()
         self.config.client_password = self.client_pw_edit.text().strip()
@@ -694,6 +751,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self._append_log(f"Impossible de sauvegarder .env : {exc}")
         self._append_log("Taille et position PC réinitialisées par défaut (380×300 px, coin auto).")
 
+    def _manual_close_overlay(self) -> None:
+        if self._overlay_proc and self._overlay_proc.poll() is None:
+            self._stop_overlay_process()
+            self._append_log("Overlay PC fermé.")
+
     def _handle_pc_display(self, payload: PcDisplayPayload, cleanup_file: bool) -> None:
         self._stop_overlay_process()
         try:
@@ -731,10 +793,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 cmd.extend(["--x", str(payload.pos_x), "--y", str(payload.pos_y)])
             if payload.play_sound:
                 cmd.append("--sound")
+            cmd.extend(["--volume", str(payload.volume)])
 
-            self._overlay_proc = subprocess.Popen(cmd, **self._subprocess_kwargs())
+            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, **self._subprocess_kwargs())
+            self._overlay_proc = proc
+
+            if payload.done_callback is not None:
+                cb = payload.done_callback
+
+                def _watch_proc() -> None:
+                    try:
+                        proc.wait()
+                    finally:
+                        cb()
+
+                threading.Thread(target=_watch_proc, daemon=True).start()
         except Exception as exc:
             self._append_log(f"Impossible d'ouvrir l'overlay PC : {exc}")
+            if payload.done_callback is not None:
+                payload.done_callback()
 
     def _toggle_connection(self) -> None:
         if self._running:
@@ -798,12 +875,10 @@ class MainWindow(QtWidgets.QMainWindow):
         ).start()
 
     def _standalone_test_worker(self, media_type: MediaType, url: str) -> None:
-        duration = (
-            self.config.video_display_seconds
-            if media_type == "video"
-            else self.config.display_seconds
-        )
-        self.signals.log_signal.emit(f"Lancement d'un test ({media_type}, {duration}s)...")
+        pc_duration = 0 if media_type == "video" else self.config.display_seconds
+        tv_duration = 10 if media_type == "video" else self.config.display_seconds
+        dur_label = "durée vidéo" if media_type == "video" else f"{pc_duration}s"
+        self.signals.log_signal.emit(f"Lancement d'un test ({media_type}, {dur_label})...")
 
         if self.config.enable_pc:
             try:
@@ -818,9 +893,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         file_path=dest,
                         author="Test ScreenPop",
                         caption="",
-                        duration=duration,
+                        duration=pc_duration,
                         corner=self.config.overlay_corner,
                         play_sound=self.config.pc_video_sound,
+                        volume=self.config.pc_video_volume,
                         width=self.config.pc_overlay_width,
                         height=self.config.pc_overlay_height,
                         pos_x=self.config.pc_overlay_x,
@@ -839,9 +915,9 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 payload = {
                     "title": "Test ScreenPop",
-                    "message": f"Affichage {media_type} ({duration}s)",
+                    "message": f"Affichage {media_type}",
                     "appTitle": "Discord",
-                    "seconds": duration,
+                    "seconds": tv_duration,
                     "corner": self.config.overlay_corner,
                     "video" if media_type == "video" else "image": url,
                 }

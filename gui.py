@@ -20,14 +20,11 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from bot import (
-    ENV_FILE,
     PROJECT_DIR,
     BotConfig,
     MediaType,
     PcDisplayPayload,
     RelayClient,
-    ShieldMediaBot,
-    build_invite_string,
     load_config_from_env,
     parse_invite_string,
     save_ui_settings_to_env,
@@ -50,6 +47,10 @@ QMainWindow, QWidget#Root {
     color: #f2f3f5;
     font-family: "Cantarell", "Inter", "Segoe UI", sans-serif;
     font-size: 13px;
+}
+QScrollArea {
+    background: transparent;
+    border: none;
 }
 QFrame.Card {
     background-color: #2b2d31;
@@ -81,15 +82,12 @@ QLineEdit, QSpinBox, QComboBox {
 QLineEdit:focus, QSpinBox:focus, QComboBox:focus {
     border: 1px solid #5865f2;
 }
-QLineEdit:read-only {
-    color: #b5bac1;
-}
 QPushButton {
     background-color: #383a40;
     color: #f2f3f5;
     border: none;
     border-radius: 8px;
-    padding: 8px 14px;
+    padding: 7px 14px;
     font-weight: 600;
 }
 QPushButton:hover {
@@ -97,24 +95,6 @@ QPushButton:hover {
 }
 QPushButton:pressed {
     background-color: #2f3136;
-}
-QPushButton:disabled {
-    background-color: #2b2d31;
-    color: #6d6f78;
-}
-QPushButton.ModeBtn {
-    background-color: #1e1f22;
-    color: #b5bac1;
-    border: 1px solid #3f4147;
-    border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12px;
-    font-weight: 600;
-}
-QPushButton.ModeBtn:checked {
-    background-color: #5865f2;
-    color: #ffffff;
-    border: 1px solid #5865f2;
 }
 QPushButton#PowerButton[running="false"] {
     background-color: #23a55a;
@@ -183,45 +163,46 @@ class ToggleSwitch(QtWidgets.QCheckBox):
         painter.end()
 
 
-class BotSignals(QtCore.QObject):
+class AppSignals(QtCore.QObject):
     log_signal = QtCore.Signal(str)
     status_signal = QtCore.Signal(str, str)
     pc_display_signal = QtCore.Signal(object, bool)
     calibration_signal = QtCore.Signal(dict)
-    clients_count_signal = QtCore.Signal(int)
-    tunnel_url_signal = QtCore.Signal(str)
 
 
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("ScreenPop — Overlay Discord (PC & Android TV)")
-        self.resize(700, 740)
-        self.setMinimumSize(620, 640)
+        self.setWindowTitle("ScreenPop")
 
         self.config: BotConfig = load_config_from_env()
-        self.signals = BotSignals()
+        self.config.app_mode = "client"
+
+        self.signals = AppSignals()
         self.signals.log_signal.connect(self._append_log)
         self.signals.status_signal.connect(self._update_status)
         self.signals.pc_display_signal.connect(self._handle_pc_display)
         self.signals.calibration_signal.connect(self._apply_calibration)
-        self.signals.clients_count_signal.connect(self._update_clients_count)
-        self.signals.tunnel_url_signal.connect(self._update_tunnel_url)
 
         self._overlay_proc: subprocess.Popen[bytes] | None = None
         self._calib_proc: subprocess.Popen[str] | None = None
-        self._bot: ShieldMediaBot | None = None
         self._client: RelayClient | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._running = False
-        self._active_ws_url = ""
         self._test_temp_dir = Path(tempfile.mkdtemp(prefix="screenpop-ui-"))
 
         self._build_ui()
         self._sync_ui_from_config()
-        self._update_status("stopped", "Arrêté")
-        self._append_log("Prêt. Choisis le mode Hôte ou Ami puis clique sur Démarrer.")
+        self._update_status("stopped", "Déconnecté")
+        self._append_log("Prêt. Renseigne le serveur puis clique sur « Se connecter ».")
+
+        # Empêche de rétrécir la fenêtre au point de couper les contrôles
+        min_hint = self.centralWidget().minimumSizeHint()
+        min_w = max(680, min_hint.width())
+        min_h = max(650, min_hint.height())
+        self.setMinimumSize(min_w, min_h)
+        self.resize(max(720, min_w), max(690, min_h))
 
     def _build_ui(self) -> None:
         root = QtWidgets.QWidget()
@@ -232,155 +213,92 @@ class MainWindow(QtWidgets.QMainWindow):
         main_layout.setContentsMargins(18, 16, 18, 16)
         main_layout.setSpacing(12)
 
-        # --- Carte d'alimentation & Sélecteur de mode ---
+        # --- En-tête + bouton Se connecter / Déconnecter ---
         power_card = QtWidgets.QFrame()
         power_card.setProperty("class", "Card")
-        power_vbox = QtWidgets.QVBoxLayout(power_card)
-        power_vbox.setContentsMargins(16, 12, 16, 12)
-        power_vbox.setSpacing(10)
+        power_card.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        power_layout = QtWidgets.QHBoxLayout(power_card)
+        power_layout.setContentsMargins(16, 12, 16, 12)
 
-        power_top = QtWidgets.QHBoxLayout()
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(3)
         app_title = QtWidgets.QLabel("ScreenPop")
-        app_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #ffffff;")
-        self.status_label = QtWidgets.QLabel("● Arrêté")
+        app_title.setStyleSheet("font-size: 19px; font-weight: 700; color: #ffffff;")
+        self.status_label = QtWidgets.QLabel("● Déconnecté")
         self.status_label.setStyleSheet("font-size: 13px; font-weight: 600; color: #949ba4;")
         title_col.addWidget(app_title)
         title_col.addWidget(self.status_label)
 
-        self.power_btn = QtWidgets.QPushButton("▶  Allumer l'hôte")
+        self.power_btn = QtWidgets.QPushButton("▶  Se connecter")
         self.power_btn.setObjectName("PowerButton")
         self.power_btn.setProperty("running", "false")
         self.power_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.power_btn.clicked.connect(self._toggle_service)
+        self.power_btn.clicked.connect(self._toggle_connection)
 
-        power_top.addLayout(title_col, stretch=1)
-        power_top.addWidget(self.power_btn)
-
-        mode_row = QtWidgets.QHBoxLayout()
-        mode_row.setSpacing(8)
-        mode_lbl = QtWidgets.QLabel("Mode :")
-        mode_lbl.setProperty("class", "Hint")
-
-        self.mode_group = QtWidgets.QButtonGroup(self)
-        self.mode_host_btn = QtWidgets.QPushButton("🏠 Hôte (Bot Discord + Relais)")
-        self.mode_host_btn.setProperty("class", "ModeBtn")
-        self.mode_host_btn.setCheckable(True)
-        self.mode_host_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-
-        self.mode_client_btn = QtWidgets.QPushButton("👥 Ami (Rejoindre sans token)")
-        self.mode_client_btn.setProperty("class", "ModeBtn")
-        self.mode_client_btn.setCheckable(True)
-        self.mode_client_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-
-        self.mode_group.addButton(self.mode_host_btn)
-        self.mode_group.addButton(self.mode_client_btn)
-        self.mode_host_btn.clicked.connect(lambda: self._switch_mode("host"))
-        self.mode_client_btn.clicked.connect(lambda: self._switch_mode("client"))
-
-        mode_row.addWidget(mode_lbl)
-        mode_row.addWidget(self.mode_host_btn, stretch=1)
-        mode_row.addWidget(self.mode_client_btn, stretch=1)
-
-        power_vbox.addLayout(power_top)
-        power_vbox.addLayout(mode_row)
+        power_layout.addLayout(title_col, stretch=1)
+        power_layout.addWidget(self.power_btn)
         main_layout.addWidget(power_card)
 
-        # --- Carte Partage Réseau (Hôte OU Ami selon le mode) ---
-        self.host_share_card = QtWidgets.QFrame()
-        self.host_share_card.setProperty("class", "Card")
-        host_layout = QtWidgets.QVBoxLayout(self.host_share_card)
-        host_layout.setContentsMargins(14, 10, 14, 10)
-        host_layout.setSpacing(8)
-
-        host_top = QtWidgets.QHBoxLayout()
-        self.relay_toggle = ToggleSwitch(self.config.enable_relay)
-        self.relay_toggle.toggled.connect(self._on_settings_changed)
-        relay_lbl = QtWidgets.QLabel("🌐 Partager aux amis")
-        relay_lbl.setProperty("class", "CardTitle")
-        self.tunnel_check = QtWidgets.QCheckBox("☁️ Tunnel Cloudflare (lien public gratuit)")
-        self.tunnel_check.toggled.connect(self._on_settings_changed)
-        self.clients_badge = QtWidgets.QLabel("👥 0 ami")
-        self.clients_badge.setStyleSheet(
-            "background-color: #1e1f22; color: #b5bac1; border-radius: 10px; padding: 3px 9px; font-size: 12px; font-weight: 600;"
+        # --- Connexion au serveur (simple et clair) ---
+        server_card = QtWidgets.QFrame()
+        server_card.setProperty("class", "Card")
+        server_card.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
-        host_top.addWidget(self.relay_toggle)
-        host_top.addWidget(relay_lbl)
-        host_top.addSpacing(8)
-        host_top.addWidget(self.tunnel_check)
-        host_top.addStretch()
-        host_top.addWidget(self.clients_badge)
+        server_layout = QtWidgets.QGridLayout(server_card)
+        server_layout.setContentsMargins(14, 12, 14, 12)
+        server_layout.setHorizontalSpacing(10)
+        server_layout.setVerticalSpacing(8)
 
-        host_invite_row = QtWidgets.QHBoxLayout()
-        host_invite_row.setSpacing(8)
-        pw_lbl = QtWidgets.QLabel("Mdp :")
-        pw_lbl.setProperty("class", "Hint")
-        self.relay_pw_edit = QtWidgets.QLineEdit()
-        self.relay_pw_edit.setFixedWidth(135)
-        self.relay_pw_edit.setPlaceholderText("mot-de-passe")
-        self.relay_pw_edit.editingFinished.connect(self._on_settings_changed)
-
-        self.invite_display = QtWidgets.QLineEdit()
-        self.invite_display.setReadOnly(True)
-        self.invite_display.setPlaceholderText("Allume l'hôte pour générer le lien d'invitation...")
-
-        self.copy_invite_btn = QtWidgets.QPushButton("📋 Copier l'invitation")
-        self.copy_invite_btn.setStyleSheet("background-color: #5865f2; color: #ffffff; padding: 6px 12px;")
-        self.copy_invite_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.copy_invite_btn.clicked.connect(self._copy_invite)
-
-        host_invite_row.addWidget(pw_lbl)
-        host_invite_row.addWidget(self.relay_pw_edit)
-        host_invite_row.addWidget(self.invite_display, stretch=1)
-        host_invite_row.addWidget(self.copy_invite_btn)
-
-        host_layout.addLayout(host_top)
-        host_layout.addLayout(host_invite_row)
-        main_layout.addWidget(self.host_share_card)
-
-        # Carte Client (pour les amis — 0 token Discord !)
-        self.client_card = QtWidgets.QFrame()
-        self.client_card.setProperty("class", "Card")
-        client_layout = QtWidgets.QVBoxLayout(self.client_card)
-        client_layout.setContentsMargins(14, 10, 14, 10)
-        client_layout.setSpacing(8)
-
-        client_title = QtWidgets.QLabel("🔗 Connexion à l'hôte (aucun token Discord requis)")
-        client_title.setProperty("class", "CardTitle")
-
-        client_row = QtWidgets.QHBoxLayout()
-        client_row.setSpacing(8)
+        lbl_addr = QtWidgets.QLabel("Serveur :")
+        lbl_addr.setProperty("class", "Hint")
         self.client_url_edit = QtWidgets.QLineEdit()
-        self.client_url_edit.setPlaceholderText("Colle le lien d'invitation : screenpop://...#motdepasse")
+        self.client_url_edit.setPlaceholderText("https://ton-serveur.onrender.com  (ou lien screenpop://...)")
         self.client_url_edit.editingFinished.connect(self._on_client_url_edited)
 
-        client_pw_lbl = QtWidgets.QLabel("Mdp :")
-        client_pw_lbl.setProperty("class", "Hint")
+        lbl_pw = QtWidgets.QLabel("Mot de passe :")
+        lbl_pw.setProperty("class", "Hint")
+
+        pw_row = QtWidgets.QHBoxLayout()
+        pw_row.setSpacing(6)
         self.client_pw_edit = QtWidgets.QLineEdit()
-        self.client_pw_edit.setFixedWidth(135)
-        self.client_pw_edit.setPlaceholderText("auto ou manuel")
+        self.client_pw_edit.setEchoMode(QtWidgets.QLineEdit.EchoMode.Password)
+        self.client_pw_edit.setPlaceholderText("Mot de passe du serveur")
         self.client_pw_edit.editingFinished.connect(self._on_settings_changed)
 
-        client_row.addWidget(self.client_url_edit, stretch=1)
-        client_row.addWidget(client_pw_lbl)
-        client_row.addWidget(self.client_pw_edit)
+        self.toggle_pw_btn = QtWidgets.QPushButton("👁")
+        self.toggle_pw_btn.setCheckable(True)
+        self.toggle_pw_btn.setFixedWidth(36)
+        self.toggle_pw_btn.setToolTip("Afficher / masquer le mot de passe")
+        self.toggle_pw_btn.setStyleSheet("padding: 6px 0px;")
+        self.toggle_pw_btn.toggled.connect(self._toggle_pw_visibility)
 
-        client_layout.addWidget(client_title)
-        client_layout.addLayout(client_row)
-        main_layout.addWidget(self.client_card)
+        pw_row.addWidget(self.client_pw_edit, stretch=1)
+        pw_row.addWidget(self.toggle_pw_btn)
 
-        # --- Cibles indépendantes (Android TV / Shield & PC) ---
-        targets_header = QtWidgets.QLabel("CIBLES D'AFFICHAGE LOCALES (ACTIVABLES INDÉPENDAMMENT)")
+        server_layout.addWidget(lbl_addr, 0, 0)
+        server_layout.addWidget(self.client_url_edit, 0, 1)
+        server_layout.addWidget(lbl_pw, 1, 0)
+        server_layout.addLayout(pw_row, 1, 1)
+        server_layout.setColumnStretch(1, 1)
+        main_layout.addWidget(server_card)
+
+        # --- Cibles d'affichage (PC & Android TV / Shield) ---
+        targets_header = QtWidgets.QLabel("OÙ AFFICHER LES MÉDIAS")
         targets_header.setProperty("class", "SectionTitle")
         main_layout.addWidget(targets_header)
 
         targets_row = QtWidgets.QHBoxLayout()
         targets_row.setSpacing(12)
 
-        # Carte Shield / Android TV
+        # Carte TV / Shield
         shield_card = QtWidgets.QFrame()
         shield_card.setProperty("class", "Card")
+        shield_card.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
         shield_layout = QtWidgets.QVBoxLayout(shield_card)
         shield_layout.setContentsMargins(14, 12, 14, 12)
         shield_layout.setSpacing(8)
@@ -403,7 +321,7 @@ class MainWindow(QtWidgets.QMainWindow):
         shield_ip_row.addWidget(ip_lbl)
         shield_ip_row.addWidget(self.shield_ip_edit)
 
-        shield_hint = QtWidgets.QLabel("Overlay TvOverlay (port 5001)")
+        shield_hint = QtWidgets.QLabel("Via TvOverlay (port 5001)")
         shield_hint.setProperty("class", "Hint")
 
         shield_layout.addLayout(shield_top)
@@ -411,9 +329,12 @@ class MainWindow(QtWidgets.QMainWindow):
         shield_layout.addWidget(shield_hint)
         shield_layout.addStretch()
 
-        # Carte PC
+        # Carte PC (jamais écrasée au redimensionnement)
         pc_card = QtWidgets.QFrame()
         pc_card.setProperty("class", "Card")
+        pc_card.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
         pc_layout = QtWidgets.QVBoxLayout(pc_card)
         pc_layout.setContentsMargins(14, 12, 14, 12)
         pc_layout.setSpacing(8)
@@ -463,7 +384,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.calibrate_btn.clicked.connect(self._start_calibration)
 
         self.reset_pos_btn = QtWidgets.QPushButton("↺")
-        self.reset_pos_btn.setToolTip("Revenir à la position automatique (coin)")
+        self.reset_pos_btn.setToolTip("Réinitialiser taille et position")
         self.reset_pos_btn.setFixedWidth(34)
         self.reset_pos_btn.setStyleSheet("padding: 6px 0px;")
         self.reset_pos_btn.clicked.connect(self._reset_pc_position)
@@ -480,19 +401,22 @@ class MainWindow(QtWidgets.QMainWindow):
         pc_layout.addLayout(calib_row)
         pc_layout.addWidget(self.pc_calib_label)
 
-        targets_row.addWidget(shield_card, stretch=1)
-        targets_row.addWidget(pc_card, stretch=1)
+        targets_row.addWidget(shield_card, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
+        targets_row.addWidget(pc_card, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
         main_layout.addLayout(targets_row)
 
-        # --- Réglages rapides & Actions ---
+        # --- Réglages rapides & Tests ---
         settings_card = QtWidgets.QFrame()
         settings_card.setProperty("class", "Card")
+        settings_card.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
         settings_layout = QtWidgets.QVBoxLayout(settings_card)
         settings_layout.setContentsMargins(14, 10, 14, 10)
         settings_layout.setSpacing(10)
 
         row1 = QtWidgets.QHBoxLayout()
-        row1.setSpacing(10)
+        row1.setSpacing(8)
 
         lbl_photo = QtWidgets.QLabel("Photo (s) :")
         self.photo_sec_spin = QtWidgets.QSpinBox()
@@ -506,17 +430,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
         lbl_corner = QtWidgets.QLabel("Coin :")
         self.corner_combo = QtWidgets.QComboBox()
-        self.corner_combo.setMinimumWidth(155)
+        self.corner_combo.setMinimumWidth(145)
         for value, label in CORNER_OPTIONS:
             self.corner_combo.addItem(label, value)
         self.corner_combo.currentIndexChanged.connect(self._on_settings_changed)
 
         row1.addWidget(lbl_photo)
         row1.addWidget(self.photo_sec_spin)
-        row1.addSpacing(8)
+        row1.addSpacing(6)
         row1.addWidget(lbl_video)
         row1.addWidget(self.video_sec_spin)
-        row1.addSpacing(8)
+        row1.addSpacing(6)
         row1.addWidget(lbl_corner)
         row1.addWidget(self.corner_combo, stretch=1)
 
@@ -526,13 +450,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.test_img_btn.clicked.connect(lambda: self._run_test("image"))
         self.test_vid_btn = QtWidgets.QPushButton("🎬 Tester Vidéo")
         self.test_vid_btn.clicked.connect(lambda: self._run_test("video"))
-        self.open_env_btn = QtWidgets.QPushButton("⚙️ Ouvrir .env")
-        self.open_env_btn.clicked.connect(self._open_env_file)
-
         row2.addWidget(self.test_img_btn)
         row2.addWidget(self.test_vid_btn)
         row2.addStretch()
-        row2.addWidget(self.open_env_btn)
 
         settings_layout.addLayout(row1)
         settings_layout.addLayout(row2)
@@ -552,8 +472,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.log_view = QtWidgets.QPlainTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setMinimumHeight(100)
         self.log_view.setMaximumBlockCount(400)
         main_layout.addWidget(self.log_view, stretch=1)
+
+    def _toggle_pw_visibility(self, visible: bool) -> None:
+        self.client_pw_edit.setEchoMode(
+            QtWidgets.QLineEdit.EchoMode.Normal
+            if visible
+            else QtWidgets.QLineEdit.EchoMode.Password
+        )
 
     def _sync_ui_from_config(self) -> None:
         widgets = [
@@ -566,20 +494,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.photo_sec_spin,
             self.video_sec_spin,
             self.corner_combo,
-            self.relay_toggle,
-            self.tunnel_check,
-            self.relay_pw_edit,
             self.client_url_edit,
             self.client_pw_edit,
         ]
         for w in widgets:
             w.blockSignals(True)
-
-        self.mode_host_btn.setChecked(self.config.app_mode == "host")
-        self.mode_client_btn.setChecked(self.config.app_mode == "client")
-        self.host_share_card.setVisible(self.config.app_mode == "host")
-        self.client_card.setVisible(self.config.app_mode == "client")
-        self.open_env_btn.setVisible(self.config.app_mode == "host")
 
         self.shield_toggle.setChecked(self.config.enable_shield)
         self.shield_ip_edit.setText(self.config.shield_ip)
@@ -591,34 +510,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.video_sec_spin.setValue(self.config.video_display_seconds)
         idx = self.corner_combo.findData(self.config.overlay_corner)
         self.corner_combo.setCurrentIndex(idx if idx >= 0 else 0)
-
-        self.relay_toggle.setChecked(self.config.enable_relay)
-        self.tunnel_check.setChecked(self.config.enable_tunnel)
-        self.relay_pw_edit.setText(self.config.relay_password)
         self.client_url_edit.setText(self.config.client_server_url)
         self.client_pw_edit.setText(self.config.client_password)
-
         self._refresh_calib_label()
-        self._refresh_invite_field()
-        self._refresh_power_button_text()
 
         for w in widgets:
             w.blockSignals(False)
-
-    def _switch_mode(self, mode: str) -> None:
-        if self._running:
-            self.mode_host_btn.setChecked(self.config.app_mode == "host")
-            self.mode_client_btn.setChecked(self.config.app_mode == "client")
-            self._append_log("Arrête d'abord ScreenPop avant de changer de mode.")
-            return
-        self.config.app_mode = mode
-        self._sync_ui_from_config()
-        try:
-            save_ui_settings_to_env(self.config)
-        except OSError:
-            pass
-        label = "Hôte (Bot + Relais)" if mode == "host" else "Ami (Client sans token)"
-        self._append_log(f"Mode sélectionné : {label}.")
 
     def _on_client_url_edited(self) -> None:
         raw = self.client_url_edit.text().strip()
@@ -630,7 +527,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.client_pw_edit.setText(embedded_pw)
             self.client_url_edit.blockSignals(False)
             self.client_pw_edit.blockSignals(False)
-            self._append_log("Lien d'invitation reconnu (adresse + mot de passe remplis).")
+            self._append_log("Lien d'invitation reconnu (serveur et mot de passe remplis).")
         self._on_settings_changed()
 
     def _refresh_calib_label(self) -> None:
@@ -639,21 +536,6 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             pos_txt = "Position : Coin auto"
         self.pc_calib_label.setText(pos_txt)
-
-    def _refresh_invite_field(self) -> None:
-        if self._active_ws_url:
-            self.invite_display.setText(
-                build_invite_string(self._active_ws_url, self.config.relay_password)
-            )
-        else:
-            self.invite_display.clear()
-
-    def _refresh_power_button_text(self) -> None:
-        if self._running:
-            text = "■  Déconnecter" if self.config.app_mode == "client" else "■  Fermer l'hôte"
-        else:
-            text = "▶  Se connecter" if self.config.app_mode == "client" else "▶  Allumer l'hôte"
-        self.power_btn.setText(text)
 
     def _on_settings_changed(self) -> None:
         self.config.enable_shield = self.shield_toggle.isChecked()
@@ -665,39 +547,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config.display_seconds = self.photo_sec_spin.value()
         self.config.video_display_seconds = self.video_sec_spin.value()
         self.config.overlay_corner = str(self.corner_combo.currentData())
-        self.config.enable_relay = self.relay_toggle.isChecked()
-        self.config.enable_tunnel = self.tunnel_check.isChecked()
-        self.config.relay_password = self.relay_pw_edit.text().strip()
         self.config.client_server_url = self.client_url_edit.text().strip()
         self.config.client_password = self.client_pw_edit.text().strip()
-
         self._refresh_calib_label()
-        self._refresh_invite_field()
 
         try:
             save_ui_settings_to_env(self.config)
         except OSError as exc:
             self._append_log(f"Impossible de sauvegarder .env : {exc}")
-
-    def _copy_invite(self) -> None:
-        invite = self.invite_display.text().strip()
-        if not invite:
-            self._append_log("Allume d'abord l'hôte pour générer le lien d'invitation.")
-            return
-        QtGui.QGuiApplication.clipboard().setText(invite)
-        self._append_log("Lien d'invitation copié ! Envoie-le à tes amis.")
-
-    def _update_clients_count(self, count: int) -> None:
-        plural = "amis" if count > 1 else "ami"
-        self.clients_badge.setText(f"👥 {count} {plural}")
-        color = "#23a55a" if count > 0 else "#b5bac1"
-        self.clients_badge.setStyleSheet(
-            f"background-color: #1e1f22; color: {color}; border-radius: 10px; padding: 3px 9px; font-size: 12px; font-weight: 600;"
-        )
-
-    def _update_tunnel_url(self, ws_url: str) -> None:
-        self._active_ws_url = ws_url
-        self._refresh_invite_field()
 
     def _append_log(self, text: str) -> None:
         ts = datetime.datetime.now().strftime("%H:%M:%S")
@@ -716,15 +573,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         is_active = state in ("starting", "online")
         self._running = is_active
-        self.mode_host_btn.setEnabled(not is_active)
-        self.mode_client_btn.setEnabled(not is_active)
-        if not is_active:
-            self._active_ws_url = ""
-            self._refresh_invite_field()
-            self._update_clients_count(0)
-
         self.power_btn.setProperty("running", "true" if is_active else "false")
-        self._refresh_power_button_text()
+        self.power_btn.setText("■  Déconnecter" if is_active else "▶  Se connecter")
         self.power_btn.style().unpolish(self.power_btn)
         self.power_btn.style().polish(self.power_btn)
 
@@ -886,96 +736,22 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self._append_log(f"Impossible d'ouvrir l'overlay PC : {exc}")
 
-    def _open_env_file(self) -> None:
-        if not ENV_FILE.exists():
-            example = PROJECT_DIR / ".env.example"
-            if example.exists():
-                shutil.copy2(example, ENV_FILE)
-            else:
-                save_ui_settings_to_env(self.config)
-        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(ENV_FILE)))
-        self._append_log("Ouverture de .env. Redémarre l'hôte après avoir modifié le token ou le salon.")
-
-    def _toggle_service(self) -> None:
+    def _toggle_connection(self) -> None:
         if self._running:
-            self._stop_service()
+            self._disconnect()
         else:
-            self._start_service()
+            self._connect()
 
-    def _start_service(self) -> None:
-        self._on_settings_changed()
-
-        if self.config.app_mode == "client":
-            self._on_client_url_edited()
-            if not self.config.client_server_url:
-                self._update_status("error", "Lien d'invitation manquant")
-                self._append_log("Colle le lien d'invitation fourni par ton ami avant de te connecter.")
-                return
-            self._update_status("starting", "Connexion à l'hôte...")
-            self._thread = threading.Thread(target=self._run_client_thread, daemon=True)
-            self._thread.start()
+    def _connect(self) -> None:
+        self._on_client_url_edited()
+        if not self.config.client_server_url:
+            self._update_status("error", "Adresse serveur manquante")
+            self._append_log("Renseigne l'adresse du serveur ScreenPop avant de te connecter.")
             return
 
-        # Mode Hôte : recharge token & salon depuis .env
-        fresh = load_config_from_env()
-        self.config.discord_token = fresh.discord_token
-        self.config.discord_channel_id = fresh.discord_channel_id
-        self.config.shield_port = fresh.shield_port
-        self.config.image_mode = fresh.image_mode
-        self.config.show_author = fresh.show_author
-        self.config.local_media_host = fresh.local_media_host
-        self.config.local_media_port = fresh.local_media_port
-        self.config.relay_port = fresh.relay_port
-
-        if not self.config.discord_token or self.config.discord_token == "ton_token_discord_ici":
-            self._update_status("error", "Token Discord manquant")
-            self._append_log("Erreur : renseigne DISCORD_TOKEN dans .env (bouton « Ouvrir .env »).")
-            return
-        if not self.config.discord_channel_id or self.config.discord_channel_id == 123456789012345678:
-            self._update_status("error", "ID de salon manquant")
-            self._append_log("Erreur : renseigne DISCORD_CHANNEL_ID dans .env (bouton « Ouvrir .env »).")
-            return
-
-        self._update_status("starting", "Démarrage de l'hôte...")
-        self._append_log("Démarrage du bot Discord + serveur relais...")
-        self._thread = threading.Thread(target=self._run_host_thread, daemon=True)
+        self._update_status("starting", "Connexion au serveur...")
+        self._thread = threading.Thread(target=self._run_client_thread, daemon=True)
         self._thread.start()
-
-    def _run_host_thread(self) -> None:
-        loop = asyncio.new_event_loop()
-        loop.set_default_executor(ThreadPoolExecutor(thread_name_prefix="asyncio"))
-        asyncio.set_event_loop(loop)
-        self._loop = loop
-
-        bot = ShieldMediaBot(
-            config=self.config,
-            on_log=lambda msg: self.signals.log_signal.emit(msg),
-            on_status=lambda st, dt: self.signals.status_signal.emit(st, dt),
-            on_pc_display=lambda payload: self.signals.pc_display_signal.emit(payload, False),
-            on_clients_change=lambda count: self.signals.clients_count_signal.emit(count),
-            on_tunnel_url=lambda url: self.signals.tunnel_url_signal.emit(url),
-        )
-        self._bot = bot
-
-        async def runner() -> None:
-            try:
-                async with bot:
-                    await bot.start(self.config.discord_token)
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                self.signals.log_signal.emit(f"Erreur bot Discord : {exc}")
-                self.signals.status_signal.emit("error", "Erreur de connexion")
-            finally:
-                if not bot.is_closed():
-                    await bot.close()
-
-        try:
-            loop.run_until_complete(runner())
-        finally:
-            loop.close()
-            self._bot = None
-            self._loop = None
 
     def _run_client_thread(self) -> None:
         loop = asyncio.new_event_loop()
@@ -998,26 +774,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self._client = None
             self._loop = None
 
-    def _stop_service(self) -> None:
-        self._append_log("Arrêt demandé...")
-        if self._bot and self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._bot.close(), self._loop)
-        elif self._client and self._loop and self._loop.is_running():
+    def _disconnect(self) -> None:
+        self._append_log("Déconnexion demandée...")
+        if self._client and self._loop and self._loop.is_running():
             asyncio.run_coroutine_threadsafe(self._client.stop(), self._loop)
         else:
-            self._update_status("stopped", "Arrêté")
+            self._update_status("stopped", "Déconnecté")
 
     def _run_test(self, media_type: MediaType) -> None:
         url = DEFAULT_TEST_VIDEO if media_type == "video" else DEFAULT_TEST_IMAGE
         if not self.config.enable_shield and not self.config.enable_pc:
-            if not (self._bot and self.config.enable_relay and self._bot.relay.client_count > 0):
-                self._append_log("Active au moins une cible (TV ou PC) pour tester !")
-                return
-
-        if self._bot and self._loop and self._loop.is_running():
-            asyncio.run_coroutine_threadsafe(
-                self._bot.enqueue_manual_test(media_type, url), self._loop
-            )
+            self._append_log("Active au moins une cible (TV ou PC) pour tester !")
             return
 
         if self._client and self._loop and self._loop.is_running():
@@ -1095,13 +862,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._stop_overlay_process()
         self._stop_calib_process()
-        if self._bot and self._loop and self._loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(self._bot.close(), self._loop)
-            try:
-                fut.result(timeout=3)
-            except Exception:
-                pass
-        elif self._client and self._loop and self._loop.is_running():
+        if self._client and self._loop and self._loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(self._client.stop(), self._loop)
             try:
                 fut.result(timeout=3)

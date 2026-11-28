@@ -451,9 +451,9 @@ class CalibrationWindow(QtWidgets.QWidget):
                 background-color: rgba(20, 22, 28, 145);
                 color: #ffffff;
                 border: 1px solid rgba(255, 255, 255, 65);
-                border-radius: 8px;
-                padding: 5px 10px;
-                font-size: 12px;
+                border-radius: 7px;
+                padding: 4px 8px;
+                font-size: 11px;
                 font-weight: 600;
             }
             QPushButton:hover {
@@ -492,33 +492,36 @@ class CalibrationWindow(QtWidgets.QWidget):
         self._info_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         add_soft_text_shadow(self._info_label)
 
-        hint_label = QtWidgets.QLabel(
+        self._hint_label = QtWidgets.QLabel(
             "Glisse pour déplacer • Tire les bords / le coin ◢ pour redimensionner\n"
             "L'overlay s'ajustera exactement aux proportions de chaque photo/vidéo"
         )
-        hint_label.setObjectName("CalibHint")
-        hint_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        hint_label.setWordWrap(True)
-        add_soft_text_shadow(hint_label)
+        self._hint_label.setObjectName("CalibHint")
+        self._hint_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._hint_label.setWordWrap(True)
+        add_soft_text_shadow(self._hint_label)
 
         preview_layout.addWidget(self._info_label)
-        preview_layout.addWidget(hint_label)
+        preview_layout.addWidget(self._hint_label)
         preview_layout.addStretch()
         layout.addWidget(preview, stretch=1)
 
         btn_row = QtWidgets.QHBoxLayout()
-        btn_row.setSpacing(6)
+        btn_row.setSpacing(4)
 
-        save_btn = QtWidgets.QPushButton("✅ Enregistrer")
+        save_btn = QtWidgets.QPushButton("✓ OK")
         save_btn.setObjectName("SaveBtn")
+        save_btn.setToolTip("Enregistrer cette taille et position")
         save_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         save_btn.clicked.connect(self._save)
 
-        auto_btn = QtWidgets.QPushButton("↺ Coin auto")
+        auto_btn = QtWidgets.QPushButton("↺ Coin")
+        auto_btn.setToolTip("Garder la taille et revenir au coin automatique")
         auto_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         auto_btn.clicked.connect(self._reset_pos)
 
-        cancel_btn = QtWidgets.QPushButton("Annuler")
+        cancel_btn = QtWidgets.QPushButton("✕")
+        cancel_btn.setToolTip("Annuler")
         cancel_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self._cancel)
 
@@ -547,9 +550,14 @@ class CalibrationWindow(QtWidgets.QWidget):
         self._refresh_info()
 
     def _refresh_info(self) -> None:
-        self._info_label.setText(
-            f"Zone max : {self.width()} × {self.height()} px   •   Position : ({self.x()}, {self.y()})"
-        )
+        compact = self.width() < 290 or self.height() < 200
+        self._hint_label.setVisible(not compact)
+        if compact:
+            self._info_label.setText(f"{self.width()}×{self.height()} px\n({self.x()}, {self.y()})")
+        else:
+            self._info_label.setText(
+                f"Zone max : {self.width()} × {self.height()} px   •   Position : ({self.x()}, {self.y()})"
+            )
 
     def _hit_test(self, pos: QtCore.QPoint) -> str:
         m = self.RESIZE_MARGIN

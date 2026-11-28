@@ -74,6 +74,7 @@ class BotConfig:
     # Mode Ami (Client)
     client_server_url: str = ""
     client_password: str = ""
+    client_name: str = ""
 
     @property
     def tvoverlay_url(self) -> str:
@@ -152,6 +153,7 @@ def load_config_from_env(env_path: Path = ENV_FILE) -> BotConfig:
         enable_tunnel=_parse_bool(os.getenv("ENABLE_TUNNEL"), True),
         client_server_url=os.getenv("CLIENT_SERVER_URL", "").strip(),
         client_password=os.getenv("CLIENT_PASSWORD", "").strip(),
+        client_name=os.getenv("CLIENT_NAME", "").strip(),
     )
 
 
@@ -177,6 +179,7 @@ def save_ui_settings_to_env(config: BotConfig, env_path: Path = ENV_FILE) -> Non
         "ENABLE_TUNNEL": "true" if config.enable_tunnel else "false",
         "CLIENT_SERVER_URL": config.client_server_url,
         "CLIENT_PASSWORD": config.client_password,
+        "CLIENT_NAME": config.client_name,
     }
 
     lines: list[str] = []
@@ -871,11 +874,13 @@ class RelayServer:
         config: BotConfig,
         emit_log: Callable[[str, int], None],
         on_clients_change: Callable[[int], None] | None = None,
+        on_presence_change: Callable[[list[str]], None] | None = None,
         on_tunnel_url: Callable[[str], None] | None = None,
     ) -> None:
         self.config = config
         self._emit_log = emit_log
         self._on_clients_change = on_clients_change
+        self._on_presence_change = on_presence_change
         self._on_tunnel_url = on_tunnel_url
         self._runner: web.AppRunner | None = None
         self._clients: dict[web.WebSocketResponse, str] = {}
@@ -887,9 +892,15 @@ class RelayServer:
     def client_count(self) -> int:
         return len(self._clients)
 
+    @property
+    def connected_names(self) -> list[str]:
+        return list(self._clients.values())
+
     def _notify_clients(self) -> None:
         if self._on_clients_change:
             self._on_clients_change(len(self._clients))
+        if self._on_presence_change:
+            self._on_presence_change(self.connected_names)
 
     async def start(self) -> None:
         app = web.Application()
@@ -937,7 +948,21 @@ class RelayServer:
         self.public_ws_url = ""
 
     async def _handle_health(self, request: web.Request) -> web.Response:
-        return web.Response(text="ScreenPop Relay OK")
+        return web.Response(text=f"ScreenPop Relay OK ({len(self._clients)} en ligne)")
+
+    async def broadcast_presence(self) -> None:
+        names = self.connected_names
+        payload = {"type": "presence", "users": names}
+        dead: list[web.WebSocketResponse] = []
+        for ws in list(self._clients.keys()):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.pop(ws, None)
+        if dead:
+            self._notify_clients()
 
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25)
@@ -961,11 +986,32 @@ class RelayServer:
             client_name = str(auth_msg.get("name", "Ami")).strip()[:40] or "Ami"
             self._clients[ws] = client_name
             self._notify_clients()
-            await ws.send_json({"type": "welcome", "message": "Connecté à ScreenPop"})
+            await ws.send_json(
+                {
+                    "type": "welcome",
+                    "message": "Connecté à ScreenPop",
+                    "users": self.connected_names,
+                }
+            )
+            await self.broadcast_presence()
             self._emit_log(f"Ami connecté : {client_name} (total : {len(self._clients)})", logging.INFO)
 
             async for msg in ws:
-                if msg.type == aiohttp.WSMsgType.ERROR:
+                if msg.type == aiohttp.WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(data, dict) and data.get("type") == "rename":
+                        new_name = str(data.get("name", "")).strip()[:40]
+                        if new_name and new_name != self._clients.get(ws):
+                            old_name = self._clients.get(ws, client_name)
+                            client_name = new_name
+                            self._clients[ws] = new_name
+                            self._notify_clients()
+                            await self.broadcast_presence()
+                            self._emit_log(f"Ami renommé : {old_name} -> {new_name}", logging.INFO)
+                elif msg.type == aiohttp.WSMsgType.ERROR:
                     break
         except asyncio.TimeoutError:
             await ws.close(code=4002, message=b"Auth timeout")
@@ -975,6 +1021,7 @@ class RelayServer:
             if ws in self._clients:
                 del self._clients[ws]
                 self._notify_clients()
+                await self.broadcast_presence()
                 self._emit_log(
                     f"Ami déconnecté : {client_name} (restants : {len(self._clients)})",
                     logging.INFO,
@@ -1106,6 +1153,32 @@ class ShieldMediaBot(discord.Client):
         self._emit_status("online", f"Hôte en ligne ({user_label})")
         self._emit_log(f"Connecté à Discord : {user_label}")
         self._emit_log(f"Salon surveillé : {self.config.discord_channel_id}")
+        await self.update_discord_presence(self.relay.connected_names)
+
+    def schedule_discord_presence(self, users: list[str]) -> None:
+        if not self.is_ready() or self.is_closed():
+            return
+        try:
+            asyncio.create_task(self.update_discord_presence(users))
+        except RuntimeError:
+            pass
+
+    async def update_discord_presence(self, users: list[str]) -> None:
+        if not self.is_ready() or self.is_closed():
+            return
+        if not users:
+            text = "personne en ligne"
+        elif len(users) <= 3:
+            text = f"{len(users)} en ligne : {', '.join(users)}"
+        else:
+            shown = ", ".join(users[:3])
+            text = f"{len(users)} en ligne : {shown} +{len(users) - 3}"
+        try:
+            await self.change_presence(
+                activity=discord.Activity(type=discord.ActivityType.watching, name=text)
+            )
+        except Exception:
+            pass
 
     def _mark_seen(self, message_id: int, url: str) -> bool:
         key = (message_id, url)
@@ -1160,6 +1233,19 @@ class ShieldMediaBot(discord.Client):
             )
 
     async def on_message(self, message: discord.Message) -> None:
+        if not message.author.bot and message.channel.id == self.config.discord_channel_id:
+            cmd = message.content.strip().lower()
+            if cmd in ("!who", "!qui", "!online", "!enligne"):
+                users = self.relay.connected_names
+                if users:
+                    reply = f"👥 **ScreenPop allumé ({len(users)}) :** {', '.join(users)}"
+                else:
+                    reply = "👥 Personne n'a ScreenPop allumé pour le moment."
+                try:
+                    await message.channel.send(reply)
+                except discord.HTTPException:
+                    pass
+                return
         await self._enqueue_message_media(message)
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
@@ -1187,15 +1273,29 @@ class RelayClient:
         on_log: Callable[[str], None] | None = None,
         on_status: Callable[[str, str], None] | None = None,
         on_pc_display: Callable[[PcDisplayPayload], None] | None = None,
+        on_presence: Callable[[list[str]], None] | None = None,
     ) -> None:
         self.config = config
         self._on_log = on_log
         self._on_status = on_status
+        self._on_presence = on_presence
         self.deliverer = LocalMediaDeliverer(
             config=config, emit_log=self._emit_log, on_pc_display=on_pc_display
         )
         self._stop_event = asyncio.Event()
         self._ws: aiohttp.ClientWebSocketResponse | None = None
+
+    def _emit_presence(self, users: list[str]) -> None:
+        if self._on_presence:
+            self._on_presence(users)
+
+    async def send_rename(self, name: str) -> None:
+        clean = name.strip()[:40] or socket.gethostname()
+        if self._ws and not self._ws.closed:
+            try:
+                await self._ws.send_json({"type": "rename", "name": clean})
+            except Exception:
+                pass
 
     def _emit_log(self, message: str, level: int = logging.INFO) -> None:
         log.log(level, message)
@@ -1244,11 +1344,12 @@ class RelayClient:
                         ws_url, heartbeat=25, timeout=15
                     ) as ws:
                         self._ws = ws
+                        display_name = self.config.client_name.strip()[:40] or socket.gethostname()
                         await ws.send_json(
                             {
                                 "type": "auth",
                                 "password": password,
-                                "name": socket.gethostname(),
+                                "name": display_name,
                             }
                         )
 
@@ -1264,6 +1365,11 @@ class RelayClient:
                                 if msg_type == "welcome":
                                     self._emit_status("online", "Connecté à l'hôte")
                                     self._emit_log("Connecté ! En attente des photos et vidéos Discord...")
+                                    if isinstance(data.get("users"), list):
+                                        self._emit_presence([str(u) for u in data["users"]])
+                                elif msg_type == "presence":
+                                    if isinstance(data.get("users"), list):
+                                        self._emit_presence([str(u) for u in data["users"]])
                                 elif msg_type == "error":
                                     err = str(data.get("message", "Erreur d'authentification"))
                                     self._emit_status("error", err)
@@ -1310,6 +1416,7 @@ class RelayClient:
                         pass
         finally:
             self._ws = None
+            self._emit_presence([])
             await self.deliverer.stop()
             if self._stop_event.is_set():
                 self._emit_status("stopped", "Déconnecté")

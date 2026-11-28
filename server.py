@@ -28,6 +28,7 @@ class CloudRelayBot(ShieldMediaBot):
     def __init__(self, config: BotConfig, relay: RelayServer) -> None:
         super().__init__(config=config)
         self.relay = relay
+        self.relay._on_presence_change = self.schedule_discord_presence
 
     async def setup_hook(self) -> None:
         # Le serveur relais est déjà démarré avant la connexion Discord
@@ -42,7 +43,7 @@ class CloudRelayBot(ShieldMediaBot):
         if sent > 0:
             self._emit_log(f"Diffusé à {sent} ami(s) connecté(s).")
             if job.message:
-                emoji = "🎬" if job.media_type in ("video", "gif") else "📺"
+                emoji = "🎬" if job.media_type in ("video", "gif", "gifv") else "📺"
                 try:
                     await job.message.add_reaction(emoji)
                 except Exception:

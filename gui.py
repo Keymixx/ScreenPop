@@ -10,6 +10,7 @@ from concurrent.futures.thread import ThreadPoolExecutor
 import datetime
 import json
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -184,6 +185,7 @@ class AppSignals(QtCore.QObject):
     status_signal = QtCore.Signal(str, str)
     pc_display_signal = QtCore.Signal(object, bool)
     calibration_signal = QtCore.Signal(dict)
+    presence_signal = QtCore.Signal(list)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -199,6 +201,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.signals.status_signal.connect(self._update_status)
         self.signals.pc_display_signal.connect(self._handle_pc_display)
         self.signals.calibration_signal.connect(self._apply_calibration)
+        self.signals.presence_signal.connect(self._update_presence_ui)
 
         self._overlay_proc: subprocess.Popen[bytes] | None = None
         self._calib_proc: subprocess.Popen[str] | None = None
@@ -294,12 +297,49 @@ class MainWindow(QtWidgets.QMainWindow):
         pw_row.addWidget(self.client_pw_edit, stretch=1)
         pw_row.addWidget(self.toggle_pw_btn)
 
+        lbl_name = QtWidgets.QLabel("Mon pseudo :")
+        lbl_name.setProperty("class", "Hint")
+        self.client_name_edit = QtWidgets.QLineEdit()
+        self.client_name_edit.setPlaceholderText(socket.gethostname())
+        self.client_name_edit.setFixedWidth(160)
+        self.client_name_edit.editingFinished.connect(self._on_name_changed)
+
+        pw_row.addSpacing(8)
+        pw_row.addWidget(lbl_name)
+        pw_row.addWidget(self.client_name_edit)
+
         server_layout.addWidget(lbl_addr, 0, 0)
         server_layout.addWidget(self.client_url_edit, 0, 1)
         server_layout.addWidget(lbl_pw, 1, 0)
         server_layout.addLayout(pw_row, 1, 1)
         server_layout.setColumnStretch(1, 1)
         main_layout.addWidget(server_card)
+
+        # --- Qui a ScreenPop allumé en direct ---
+        presence_card = QtWidgets.QFrame()
+        presence_card.setProperty("class", "Card")
+        presence_card.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        presence_layout = QtWidgets.QHBoxLayout(presence_card)
+        presence_layout.setContentsMargins(14, 9, 14, 9)
+        presence_layout.setSpacing(8)
+
+        self.presence_title = QtWidgets.QLabel("👥 En ligne (0) :")
+        self.presence_title.setStyleSheet("color: #dbdee1; font-size: 12.5px; font-weight: 700;")
+
+        self.presence_pills_layout = QtWidgets.QHBoxLayout()
+        self.presence_pills_layout.setContentsMargins(0, 0, 0, 0)
+        self.presence_pills_layout.setSpacing(6)
+
+        self.presence_empty_label = QtWidgets.QLabel("Connecte-toi pour voir qui a ScreenPop allumé")
+        self.presence_empty_label.setProperty("class", "Hint")
+
+        presence_layout.addWidget(self.presence_title)
+        presence_layout.addLayout(self.presence_pills_layout)
+        presence_layout.addWidget(self.presence_empty_label)
+        presence_layout.addStretch()
+        main_layout.addWidget(presence_card)
 
         # --- Cibles d'affichage (PC & Android TV / Shield) ---
         targets_header = QtWidgets.QLabel("OÙ AFFICHER LES MÉDIAS")
@@ -528,6 +568,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.corner_combo,
             self.client_url_edit,
             self.client_pw_edit,
+            self.client_name_edit,
         ]
         for w in widgets:
             w.blockSignals(True)
@@ -545,6 +586,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.corner_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.client_url_edit.setText(self.config.client_server_url)
         self.client_pw_edit.setText(self.config.client_password)
+        self.client_name_edit.setText(self.config.client_name)
         self._refresh_calib_label()
 
         for w in widgets:
@@ -594,6 +636,44 @@ class MainWindow(QtWidgets.QMainWindow):
         self._send_live_overlay_cmd(f"sound {1 if self.config.pc_video_sound else 0}")
         self._send_live_overlay_cmd(f"volume {self.config.pc_video_volume}")
 
+    def _on_name_changed(self) -> None:
+        self._on_settings_changed()
+        if self._client and self._loop and self._loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self._client.send_rename(self.config.client_name), self._loop
+            )
+
+    def _update_presence_ui(self, users: list[str]) -> None:
+        while self.presence_pills_layout.count():
+            item = self.presence_pills_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        self.presence_title.setText(f"👥 En ligne ({len(users)}) :")
+        if not users:
+            self.presence_empty_label.setText(
+                "Personne d'autre en ligne"
+                if self._running
+                else "Connecte-toi pour voir qui a ScreenPop allumé"
+            )
+            self.presence_empty_label.show()
+            return
+
+        self.presence_empty_label.hide()
+        for name in users[:8]:
+            pill = QtWidgets.QLabel(f"● {name}")
+            pill.setStyleSheet(
+                "background-color: rgba(35, 165, 90, 42); color: #7ee787; "
+                "border: 1px solid rgba(35, 165, 90, 120); border-radius: 10px; "
+                "padding: 2px 9px; font-size: 12px; font-weight: 600;"
+            )
+            self.presence_pills_layout.addWidget(pill)
+        if len(users) > 8:
+            extra = QtWidgets.QLabel(f"+{len(users) - 8}")
+            extra.setProperty("class", "Hint")
+            self.presence_pills_layout.addWidget(extra)
+
     def _on_settings_changed(self) -> None:
         self.config.enable_shield = self.shield_toggle.isChecked()
         self.config.shield_ip = self.shield_ip_edit.text().strip()
@@ -606,6 +686,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.config.overlay_corner = str(self.corner_combo.currentData())
         self.config.client_server_url = self.client_url_edit.text().strip()
         self.config.client_password = self.client_pw_edit.text().strip()
+        self.config.client_name = self.client_name_edit.text().strip()
         self._refresh_calib_label()
 
         try:
@@ -841,6 +922,7 @@ class MainWindow(QtWidgets.QMainWindow):
             on_log=lambda msg: self.signals.log_signal.emit(msg),
             on_status=lambda st, dt: self.signals.status_signal.emit(st, dt),
             on_pc_display=lambda payload: self.signals.pc_display_signal.emit(payload, False),
+            on_presence=lambda users: self.signals.presence_signal.emit(users),
         )
         self._client = client
 

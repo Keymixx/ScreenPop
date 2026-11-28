@@ -1,0 +1,15 @@
+# Secrets & configuration locale (NE JAMAIS PARTAGER)
+.env
+
+# Environnement virtuel & caches Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Fichiers temporaires & OS
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -12,6 +12,10 @@ if hasattr(sys, "set_lazy_imports_filter"):
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
+import threading
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtMultimedia, QtWidgets
@@ -35,6 +39,60 @@ def compute_corner_position(corner: str, width: int, height: int, margin: int = 
     if corner == "bottom_start":
         return geo.left() + margin, geo.bottom() - height - margin
     return geo.right() - width - margin, geo.bottom() - height - margin
+
+
+def prefer_xwayland() -> None:
+    """Sous Linux/Wayland, force XWayland (xcb) : Wayland interdit de placer une fenêtre
+    aux coordonnées calibrées. Appliqué ici pour fonctionner même si la GUI n'a pas été
+    lancée via start.sh."""
+    if (
+        sys.platform.startswith("linux")
+        and os.environ.get("DISPLAY")
+        and not os.environ.get("QT_QPA_PLATFORM")
+    ):
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
+
+
+def pin_window_on_hyprland(pid: int) -> None:
+    """Épingle l'overlay sous Hyprland pour qu'il apparaisse sur le workspace actif
+    (et le suive si on change de workspace pendant l'affichage)."""
+    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return
+    hyprctl = shutil.which("hyprctl")
+    if not hyprctl:
+        return
+
+    def run(*cmd: str) -> str:
+        return subprocess.run([hyprctl, *cmd], capture_output=True, text=True, timeout=2).stdout
+
+    def find_window() -> dict | None:
+        for client in json.loads(run("clients", "-j") or "[]"):
+            if client.get("pid") == pid:
+                return client
+        return None
+
+    def worker() -> None:
+        try:
+            # hyprctl répond "ok" même si la fenêtre n'existe pas encore : on attend qu'elle soit mappée
+            for _ in range(40):
+                client = find_window()
+                if client is not None:
+                    break
+                threading.Event().wait(0.05)
+            else:
+                return
+            if client.get("pinned"):
+                return
+            addr = client["address"]
+            # Hyprland >= 0.55 (config Lua), puis dispatcher classique des versions précédentes
+            run("dispatch", f'hl.dsp.window.pin({{ action = "enable", window = "address:{addr}" }})')
+            client = find_window()
+            if client is not None and not client.get("pinned"):
+                run("dispatch", "pin", f"address:{addr}")
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError):
+            pass
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def rounded_pixmap(pixmap: QtGui.QPixmap, radius: int = 12) -> QtGui.QPixmap:
@@ -723,6 +781,7 @@ def main() -> None:
     parser.add_argument("--result-file", default="")
     args = parser.parse_args()
 
+    prefer_xwayland()
     app = QtWidgets.QApplication([])
 
     if args.calibrate:
@@ -755,6 +814,7 @@ def main() -> None:
     )
     overlay.show()
     overlay.raise_()
+    pin_window_on_hyprland(os.getpid())
     app.exec()
 
 

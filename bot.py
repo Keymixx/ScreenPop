@@ -13,7 +13,7 @@ import sys
 import tempfile
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
 from urllib.parse import urlparse
@@ -30,6 +30,11 @@ GIF_EXTENSIONS = (".gif",)
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts", ".m3u8", ".mpd")
 VALID_CORNERS = {"top_start", "top_end", "bottom_start", "bottom_end"}
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 Mo max pour la sécurité des clients
+MAX_PARALLEL_DOWNLOADS = 3  # Préchargement des médias en file pendant l'affichage du précédent
+# La TV doit répondre vite : sinon elle ne bloque plus l'affichage PC ni la file d'attente
+SHIELD_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3)
+SHIELD_RETRY_DELAY = 60.0  # Pause des envois TV après une TV injoignable (secondes)
+DISPLAY_GAP_SECONDS = 0.4  # Petit temps mort entre deux médias affichés
 
 MediaType = Literal["image", "gif", "video"]
 
@@ -242,6 +247,8 @@ class MediaJob:
     media_url: str
     author: str
     caption: str
+    # Téléchargement lancé dès la réception (pendant que le média précédent s'affiche)
+    prefetch: "asyncio.Task[Path] | None" = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -441,6 +448,9 @@ class LocalMediaDeliverer:
         self.hosted_files: dict[str, Path] = {}
         self.temp_dir = Path(tempfile.mkdtemp(prefix="screenpop-"))
         self.ffmpeg_encoder: str | None = None
+        self._download_sem = asyncio.Semaphore(MAX_PARALLEL_DOWNLOADS)
+        self._prefetch_tasks: set[asyncio.Task[Path]] = set()
+        self._shield_paused_until = 0.0
 
     async def start(self) -> None:
         timeout = aiohttp.ClientTimeout(total=20)
@@ -459,6 +469,8 @@ class LocalMediaDeliverer:
     async def stop(self) -> None:
         if self.worker_task:
             self.worker_task.cancel()
+        for task in list(self._prefetch_tasks):
+            task.cancel()
         if self.web_runner:
             await self.web_runner.cleanup()
         if self.http_session:
@@ -466,7 +478,57 @@ class LocalMediaDeliverer:
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     async def enqueue(self, job: MediaJob) -> None:
+        if self.config.enable_pc and self._on_pc_display is not None and job.prefetch is None:
+            # Télécharge tout de suite, sans attendre que le média précédent ait fini de s'afficher
+            task = asyncio.create_task(self._prefetch_download(job))
+            self._prefetch_tasks.add(task)
+            task.add_done_callback(self._prefetch_tasks.discard)
+            job.prefetch = task
         await self.queue.put(job)
+
+    async def _prefetch_download(self, job: MediaJob) -> Path:
+        async with self._download_sem:
+            return await self._download_to_temp(job.media_url, job.media_type)
+
+    async def _get_downloaded_file(self, job: MediaJob) -> Path:
+        if job.prefetch is not None:
+            return await job.prefetch
+        return await self._download_to_temp(job.media_url, job.media_type)
+
+    async def _get_prefetched_file(self, job: MediaJob) -> Path | None:
+        """Fichier déjà préchargé pour le PC (réutilisé par la TV), sinon None."""
+        if job.prefetch is None:
+            return None
+        try:
+            return await job.prefetch
+        except Exception:
+            return None
+
+    @staticmethod
+    def _cleanup_prefetch(job: MediaJob) -> None:
+        task = job.prefetch
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        elif not task.cancelled() and task.exception() is None:
+            _safe_unlink(task.result())
+
+    def _shield_is_paused(self) -> bool:
+        return asyncio.get_running_loop().time() < self._shield_paused_until
+
+    def _handle_shield_error(self, exc: Exception) -> None:
+        if isinstance(exc, (aiohttp.ClientConnectionError, asyncio.TimeoutError, OSError)):
+            self._shield_paused_until = asyncio.get_running_loop().time() + SHIELD_RETRY_DELAY
+            reason = str(exc) or exc.__class__.__name__
+            self._emit_log(
+                f"TV / Shield injoignable ({self.config.shield_ip}:{self.config.shield_port} — {reason}). "
+                f"Envoi TV mis en pause {int(SHIELD_RETRY_DELAY)}s. "
+                "Désactive « Android TV / Shield » si tu ne l'utilises pas sur ce PC.",
+                logging.WARNING,
+            )
+        else:
+            self._emit_log(f"Erreur envoi TV : {exc}", logging.ERROR)
 
     async def _start_local_media_server(self) -> None:
         app = web.Application()
@@ -577,7 +639,7 @@ class LocalMediaDeliverer:
         return local_url, mp4_filename, mp4_path
 
     async def _send_to_shield(
-        self, job: MediaJob, duration: int, downloaded_path: Path | None
+        self, job: MediaJob, duration: int
     ) -> tuple[str, str | None, Path | None]:
         assert self.http_session is not None
         if not self.config.shield_ip:
@@ -591,6 +653,7 @@ class LocalMediaDeliverer:
             payload_media_key = "video"
             payload_media_value = job.media_url
         elif job.media_type == "gif" and self.ffmpeg_encoder and self.web_runner:
+            downloaded_path = await self._get_prefetched_file(job)
             try:
                 local_url, hosted_key, hosted_path = await self._convert_gif_to_hosted_mp4(
                     job.media_url, duration, downloaded_path
@@ -605,6 +668,9 @@ class LocalMediaDeliverer:
                 sent_as = "image"
         else:
             payload_media_key = "image"
+            downloaded_path = (
+                await self._get_prefetched_file(job) if self.config.image_mode == "base64" else None
+            )
             payload_media_value = await self._prepare_image_field(job.media_url, downloaded_path)
 
         payload: dict[str, object] = {
@@ -618,7 +684,9 @@ class LocalMediaDeliverer:
             if job.caption:
                 payload["message"] = job.caption
 
-        async with self.http_session.post(self.config.tvoverlay_url, json=payload) as resp:
+        async with self.http_session.post(
+            self.config.tvoverlay_url, json=payload, timeout=SHIELD_TIMEOUT
+        ) as resp:
             body = await resp.text()
             if resp.status >= 400:
                 if hosted_key:
@@ -636,15 +704,37 @@ class LocalMediaDeliverer:
         except discord.HTTPException:
             pass
 
+    async def _show_on_pc(self, job: MediaJob, duration: int) -> Path:
+        pc_file = await self._get_downloaded_file(job)
+        assert self._on_pc_display is not None
+        self._on_pc_display(
+            PcDisplayPayload(
+                media_type=job.media_type,
+                file_path=pc_file,
+                author=job.author if self.config.show_author else "",
+                caption=job.caption if self.config.show_author else "",
+                duration=duration,
+                corner=self.config.overlay_corner,
+                play_sound=self.config.pc_video_sound,
+                width=self.config.pc_overlay_width,
+                height=self.config.pc_overlay_height,
+                pos_x=self.config.pc_overlay_x,
+                pos_y=self.config.pc_overlay_y,
+            )
+        )
+        return pc_file
+
     async def _queue_worker(self) -> None:
+        loop = asyncio.get_running_loop()
         while True:
             job = await self.queue.get()
             hosted_key: str | None = None
             hosted_path: Path | None = None
             pc_file: Path | None = None
+            shield_task: asyncio.Task[tuple[str, str | None, Path | None]] | None = None
             try:
-                use_shield = self.config.enable_shield
                 use_pc = self.config.enable_pc and self._on_pc_display is not None
+                use_shield = self.config.enable_shield and not self._shield_is_paused()
 
                 if not use_shield and not use_pc:
                     continue
@@ -657,53 +747,48 @@ class LocalMediaDeliverer:
 
                 pc_ok = False
                 shield_ok = False
-                sent_as: str = job.media_type
+                shown_at: float | None = None
+
+                # La TV est servie en parallèle : une TV lente/injoignable ne retarde plus le PC
+                if use_shield:
+                    shield_task = asyncio.create_task(self._send_to_shield(job, duration))
 
                 if use_pc:
                     try:
-                        pc_file = await self._download_to_temp(job.media_url, job.media_type)
-                        assert self._on_pc_display is not None
-                        self._on_pc_display(
-                            PcDisplayPayload(
-                                media_type=job.media_type,
-                                file_path=pc_file,
-                                author=job.author if self.config.show_author else "",
-                                caption=job.caption if self.config.show_author else "",
-                                duration=duration,
-                                corner=self.config.overlay_corner,
-                                play_sound=self.config.pc_video_sound,
-                                width=self.config.pc_overlay_width,
-                                height=self.config.pc_overlay_height,
-                                pos_x=self.config.pc_overlay_x,
-                                pos_y=self.config.pc_overlay_y,
-                            )
-                        )
+                        pc_file = await self._show_on_pc(job, duration)
                         pc_ok = True
+                        shown_at = loop.time()
                         self._emit_log(f"Affiché sur le PC ({job.media_type}, {duration}s)", logging.INFO)
                     except Exception as exc:
                         self._emit_log(f"Erreur affichage PC : {exc}", logging.ERROR)
 
-                if use_shield:
+                if shield_task is not None:
                     try:
-                        sent_as, hosted_key, hosted_path = await self._send_to_shield(
-                            job, duration, pc_file
-                        )
+                        sent_as, hosted_key, hosted_path = await shield_task
                         shield_ok = True
+                        if shown_at is None:
+                            shown_at = loop.time()
                         self._emit_log(f"Envoyé sur la TV ({sent_as}, {duration}s)", logging.INFO)
                     except Exception as exc:
-                        self._emit_log(f"Erreur envoi TV : {exc}", logging.ERROR)
+                        self._handle_shield_error(exc)
 
                 if pc_ok or shield_ok:
                     emoji = "🎬" if job.media_type in ("video", "gif") else "📺"
                     await self._safe_react(job.message, emoji)
-                    await asyncio.sleep(duration + 1.0)
+                    # Attend la fin de l'affichage en cours (le temps déjà passé est décompté)
+                    remaining = duration + DISPLAY_GAP_SECONDS - (loop.time() - (shown_at or loop.time()))
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
                 else:
                     await self._safe_react(job.message, "❌")
             finally:
+                if shield_task is not None and not shield_task.done():
+                    shield_task.cancel()
                 if hosted_key:
                     self.hosted_files.pop(hosted_key, None)
                 _safe_unlink(hosted_path)
                 _safe_unlink(pc_file)
+                self._cleanup_prefetch(job)
                 self.queue.task_done()
 
 

@@ -8,6 +8,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Binaires locaux optionnels
+cloudflared
+cloudflared.exe
+
 # Fichiers temporaires & OS
 *.log
 .DS_Store

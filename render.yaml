@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: screenpop-relay
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-server.txt
+    startCommand: python server.py
+    healthCheckPath: /
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: DISCORD_CHANNEL_ID
+        sync: false
+      - key: RELAY_PASSWORD
+        sync: false

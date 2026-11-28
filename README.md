@@ -37,7 +37,7 @@
 
 ### Option B — Avec Git
 ```bash
-git clone https://github.com/TON_PSEUDO/ScreenPop.git
+git clone https://github.com/Keymixx/ScreenPop.git
 cd ScreenPop
 ```
 

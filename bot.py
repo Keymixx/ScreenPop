@@ -334,16 +334,28 @@ def extract_media(message: discord.Message) -> list[tuple[MediaType, str]]:
             add("image", attachment.url)
 
     for embed in message.embeds:
-        if embed.video and embed.video.url and (
-            embed.type == "gifv" or is_playable_video_url(embed.video.url)
-        ):
-            add("video", embed.video.url)
-        elif embed.image and embed.image.url:
-            kind: MediaType = "gif" if _url_has_extension(embed.image.url, GIF_EXTENSIONS) else "image"
-            add(kind, embed.image.url)
-        elif embed.type == "image" and embed.url:
-            kind = "gif" if _url_has_extension(embed.url, GIF_EXTENSIONS) else "image"
-            add(kind, embed.url)
+        if embed.video and (embed.video.proxy_url or embed.video.url):
+            raw_vid = embed.video.url or ""
+            vid_url = embed.video.proxy_url or raw_vid
+            if embed.type == "gifv" or is_playable_video_url(raw_vid) or is_playable_video_url(vid_url):
+                add("video", vid_url)
+                continue
+
+        if embed.image and (embed.image.proxy_url or embed.image.url):
+            raw_img = embed.image.url or ""
+            # proxy_url est fraîchement signé par Discord (évite les 404 sur les GIFs favoris expirés)
+            img_url = embed.image.proxy_url or raw_img
+            is_gif = _url_has_extension(raw_img, GIF_EXTENSIONS) or _url_has_extension(img_url, GIF_EXTENSIONS)
+            add("gif" if is_gif else "image", img_url)
+            continue
+
+        if embed.type == "image":
+            thumb = embed.thumbnail
+            raw_url = (thumb.url if thumb and thumb.url else None) or embed.url or ""
+            best_url = (thumb.proxy_url if thumb and thumb.proxy_url else None) or raw_url
+            if best_url:
+                is_gif = _url_has_extension(raw_url, GIF_EXTENSIONS) or _url_has_extension(best_url, GIF_EXTENSIONS)
+                add("gif" if is_gif else "image", best_url)
 
     return items
 
@@ -475,7 +487,8 @@ class LocalMediaDeliverer:
         assert self.http_session is not None
         if not url.lower().startswith(("http://", "https://")):
             raise ValueError("URL média refusée (seuls http/https sont autorisés).")
-        async with self.http_session.get(url) as resp:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        async with self.http_session.get(url, headers=headers) as resp:
             resp.raise_for_status()
             ext = _guess_extension(url, media_type, resp.headers.get("Content-Type"))
             path = self.temp_dir / f"dl-{uuid.uuid4().hex}{ext}"

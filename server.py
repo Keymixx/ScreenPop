@@ -15,7 +15,13 @@ import os
 
 import aiohttp
 
-from bot import BotConfig, RelayServer, ShieldMediaBot, load_config_from_env
+from bot import (
+    BotConfig,
+    RelayServer,
+    ShieldMediaBot,
+    _resolve_ytdlp_cookies_file,
+    load_config_from_env,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -79,6 +85,11 @@ async def run_server() -> None:
     )
     # Ouvre le port HTTP/WebSocket immédiatement pour les healthchecks cloud
     await relay.start()
+    cookies_path = _resolve_ytdlp_cookies_file()
+    if cookies_path:
+        log.info("Cookies yt-dlp actifs côté serveur (%s)", cookies_path)
+    else:
+        log.info("Aucun cookie yt-dlp configuré (Reels publics uniquement)")
     log.info("Serveur cloud ScreenPop prêt sur le port %d (endpoint /ws)", config.relay_port)
 
     bot = CloudRelayBot(config=config, relay=relay)

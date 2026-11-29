@@ -500,15 +500,19 @@ def _resolve_ytdlp_cookies_file() -> str | None:
     if cookies_file and Path(cookies_file).exists():
         return cookies_file
 
-    cookies_b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
-    if not cookies_b64:
+    raw_b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    if not raw_b64:
         return None
 
+    # Clean accidental whitespace/newlines or stray zsh '%' prompt marker
+    cookies_b64 = "".join(raw_b64.split()).rstrip("%")
     if _CACHED_COOKIES_PATH and _CACHED_COOKIES_PATH.exists() and _CACHED_COOKIES_B64 == cookies_b64:
         return str(_CACHED_COOKIES_PATH)
 
     try:
-        decoded = base64.b64decode(cookies_b64)
+        # Pad base64 if trailing '=' signs were truncated
+        pad = (-len(cookies_b64)) % 4
+        decoded = base64.b64decode(cookies_b64 + ("=" * pad))
         tmp_path = Path(tempfile.gettempdir()) / f"screenpop-cookies-{os.getpid()}.txt"
         tmp_path.write_bytes(decoded)
         if sys.platform != "win32":
@@ -518,8 +522,11 @@ def _resolve_ytdlp_cookies_file() -> str | None:
                 pass
         _CACHED_COOKIES_PATH = tmp_path
         _CACHED_COOKIES_B64 = cookies_b64
+        line_count = decoded.count(b"\n")
+        log.info("Loaded yt-dlp cookies from YTDLP_COOKIES_B64 (%d bytes, %d lines)", len(decoded), line_count)
         return str(tmp_path)
-    except Exception:
+    except Exception as exc:
+        log.error("Failed to decode YTDLP_COOKIES_B64: %s", exc)
         return None
 
 
@@ -609,11 +616,25 @@ async def extract_video_url_with_ytdlp(url: str) -> str | None:
                 return None
             if "entries" in info and info["entries"]:
                 info = info["entries"][0]
-            # Never return a video-only stream without audio: let clients merge video+audio instead
-            if info.get("acodec") == "none":
-                return None
-            direct_url = info.get("url")
+            # Never return a video-only stream without audio: try finding a progressive MP4 with audio first
+            direct_url = info.get("url") if info.get("acodec") != "none" else None
+            if not direct_url:
+                for fmt_item in reversed(info.get("formats") or []):
+                    if (
+                        fmt_item.get("ext") == "mp4"
+                        and fmt_item.get("vcodec") != "none"
+                        and fmt_item.get("acodec") != "none"
+                        and isinstance(fmt_item.get("url"), str)
+                    ):
+                        direct_url = fmt_item["url"]
+                        break
             if not direct_url or not isinstance(direct_url, str):
+                log.warning(
+                    "Server-side yt-dlp found no progressive MP4 with audio for %s (fmt=%s, acodec=%s)",
+                    clean_url,
+                    info.get("format_id"),
+                    info.get("acodec"),
+                )
                 return None
             # Instagram CDN URLs are pre-signed and downloadable without cookies even when extracted with cookies
             headers = info.get("http_headers") or {}

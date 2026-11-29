@@ -303,8 +303,12 @@ class RoundedMediaWidget(QtWidgets.QWidget):
         painter: QtGui.QPainter, rect: QtCore.QRect, flags: int, text: str
     ) -> None:
         """Draw crisp white text with a solid dark outline for legibility over any video frame."""
-        painter.setPen(QtGui.QColor(0, 0, 0, 235))
-        for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2), (0, -1), (-2, 0), (2, 0)):
+        painter.setPen(QtGui.QColor(0, 0, 0, 240))
+        for dx, dy in (
+            (-2, -1), (2, -1), (-2, 1), (2, 1),
+            (-1, -2), (1, -2), (-1, 2), (1, 2),
+            (0, 2), (0, -2), (-2, 0), (2, 0),
+        ):
             painter.drawText(rect.translated(dx, dy), flags, text)
         painter.setPen(QtGui.QColor("#ffffff"))
         painter.drawText(rect, flags, text)
@@ -327,7 +331,7 @@ class RoundedMediaWidget(QtWidgets.QWidget):
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing)
 
-        font_px = max(12, min(22, int(w * 0.058)))
+        font_px = max(15, min(30, int(w * 0.078)))
         font = QtGui.QFont(self.font())
         font.setPixelSize(font_px)
         font.setWeight(QtGui.QFont.Weight.ExtraBold)

@@ -25,7 +25,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -53,6 +53,14 @@ TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 INSTAGRAM_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/"
     r"(?:reel|reels|p|tv|share/reel|share/p)/[^\s<>\"')]+",
+    re.IGNORECASE,
+)
+TIKTOK_PHOTO_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?tiktok\.com/@[^/\s]+/photo/\d+",
+    re.IGNORECASE,
+)
+TIKTOK_SHORT_URL_RE = re.compile(
+    r"https?://(?:vm|vt)\.tiktok\.com/[^\s<>\"')]+",
     re.IGNORECASE,
 )
 REEL_SHORT_URL_RE = re.compile(
@@ -683,16 +691,74 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
     return await asyncio.to_thread(_run)
 
 
+async def resolve_tiktok_photo_images(
+    url: str,
+    session: aiohttp.ClientSession | None = None,
+    max_images: int = 5,
+) -> list[str]:
+    """Resolve TikTok `/photo/` slideshow URLs into direct image URLs via the TikWM public API."""
+    api_url = f"https://www.tikwm.com/api/?url={quote(url, safe='')}"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        if session is not None:
+            async with session.get(
+                api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
+                if resp.status >= 400:
+                    return []
+                payload = await resp.json(content_type=None)
+        else:
+            import urllib.request
+
+            def _fetch() -> dict:
+                req = urllib.request.Request(api_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+            payload = await asyncio.to_thread(_fetch)
+    except Exception as exc:
+        log.warning("TikTok photo resolution failed for %s: %s", url, exc)
+        return []
+
+    data = payload.get("data") if isinstance(payload, dict) else None
+    raw_images = data.get("images") if isinstance(data, dict) else None
+    if not isinstance(raw_images, list):
+        return []
+    return [
+        u for u in raw_images if isinstance(u, str) and u.startswith(("http://", "https://"))
+    ][:max_images]
+
+
 async def resolve_reel_for_broadcast(
     url: str, session: aiohttp.ClientSession | None = None
-) -> tuple[MediaType, str]:
-    """Attempt server-side MP4 extraction via yt-dlp; fall back to broadcasting `('reel', url)` to clients."""
+) -> list[tuple[MediaType, str]]:
+    """Resolve Instagram Reels and TikTok photo slideshows server-side; fall back to `('reel', url)`."""
     clean_url = normalize_reel_url(url)
     if INSTAGRAM_URL_RE.match(clean_url):
         direct = await extract_video_url_with_ytdlp(clean_url)
         if direct:
-            return "video", direct
-    return "reel", clean_url
+            return [("video", direct)]
+        return [("reel", clean_url)]
+
+    check_url = clean_url
+    if TIKTOK_SHORT_URL_RE.match(clean_url) and session is not None:
+        try:
+            async with session.get(
+                clean_url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                check_url = str(resp.url)
+        except Exception:
+            pass
+
+    if TIKTOK_PHOTO_URL_RE.match(check_url):
+        imgs = await resolve_tiktok_photo_images(check_url, session=session)
+        if imgs:
+            return [("image", img_url) for img_url in imgs]
+
+    return [("reel", clean_url)]
 
 
 async def probe_video_duration(file_path: Path) -> int | None:
@@ -851,8 +917,21 @@ class LocalMediaDeliverer:
             raise ValueError("URL média refusée (seuls http/https sont autorisés).")
 
         if media_type == "reel":
-            # Téléchargement direct depuis l'IP résidentielle via yt-dlp
-            return await download_reel_with_ytdlp(url, self.temp_dir)
+            # Handle TikTok /photo/ slideshows directly (yt-dlp does not support TikTok photo mode)
+            if TIKTOK_PHOTO_URL_RE.match(url):
+                imgs = await resolve_tiktok_photo_images(url, session=self.http_session, max_images=1)
+                if imgs:
+                    return await self._download_to_temp(imgs[0], "image")
+            try:
+                return await download_reel_with_ytdlp(url, self.temp_dir)
+            except Exception as exc:
+                if "tiktok.com" in url.lower() and "unsupported url" in str(exc).lower():
+                    imgs = await resolve_tiktok_photo_images(
+                        url, session=self.http_session, max_images=1
+                    )
+                    if imgs:
+                        return await self._download_to_temp(imgs[0], "image")
+                raise
 
         headers = {"User-Agent": "Mozilla/5.0"}
         async with self.http_session.get(url, headers=headers) as resp:
@@ -1046,6 +1125,9 @@ class LocalMediaDeliverer:
                 if use_pc or (use_shield and is_real_video):
                     try:
                         pc_file = await self._get_downloaded_file(job)
+                        if job.media_type == "reel" and pc_file.suffix.lower() in IMAGE_EXTENSIONS:
+                            job.media_type = "image"
+                            is_real_video = False
                         if is_real_video:
                             probed_duration = await probe_video_duration(pc_file)
                     except Exception as exc:
@@ -1509,23 +1591,26 @@ class ShieldMediaBot(discord.Client):
         for media_type, url in media_items:
             if not self._mark_seen(message.id, url):
                 continue
-            final_type: MediaType = media_type
-            final_url = url
+            resolved_items: list[tuple[MediaType, str]]
             if media_type == "reel":
                 self._emit_log(f"Résolution du Reel envoyé par {message.author.display_name}...")
-                final_type, final_url = await resolve_reel_for_broadcast(
+                resolved_items = await resolve_reel_for_broadcast(
                     url, self.deliverer.http_session
                 )
-            self._emit_log(f"Média reçu ({final_type}) de {message.author.display_name}")
-            await self._dispatch_job(
-                MediaJob(
-                    message=message,
-                    media_type=final_type,
-                    media_url=final_url,
-                    author=message.author.display_name,
-                    caption=caption,
+            else:
+                resolved_items = [(media_type, url)]
+
+            for final_type, final_url in resolved_items:
+                self._emit_log(f"Média reçu ({final_type}) de {message.author.display_name}")
+                await self._dispatch_job(
+                    MediaJob(
+                        message=message,
+                        media_type=final_type,
+                        media_url=final_url,
+                        author=message.author.display_name,
+                        caption=caption,
+                    )
                 )
-            )
 
     async def on_message(self, message: discord.Message) -> None:
         if not message.author.bot and message.channel.id == self.config.discord_channel_id:

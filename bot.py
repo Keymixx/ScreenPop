@@ -492,18 +492,34 @@ def normalize_reel_url(url: str) -> str:
 
 
 def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
+    # Exclut HEVC/H.265 (bytevc1 sur TikTok), non décodé par FFmpeg Fedora ni Windows sans extension HEVC
+    no_hevc = "[vcodec!*=hev][vcodec!*=hvc][vcodec!*=265]"
+    # Autorise le 1080p paysage (1920x1080) ET portrait (1080x1920) tout en bloquant la 4K
+    max_res = "[width<=1920][height<=1920]"
     if allow_merge and shutil.which("ffmpeg"):
-        # Limite à 1080p (rapide, fluide), privilégie l'audio original sur les YouTube Shorts doublés,
-        # et fusionne vidéo + audio (DASH Instagram / YouTube Shorts / TikTok)
+        # 1) Flux DASH séparés (YouTube Shorts / Instagram) fusionnés en MP4 (audio original prioritaire)
+        # 2) Flux déjà muxés H.264/non-HEVC (ex. TikTok MP4 H.264+AAC sans watermark)
+        # 3) Repli large en dernier recours
         fmt = (
-            "bv*[height<=1080][ext=mp4]+ba[format_note*=original][ext=m4a]/"
-            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
-            "bv*[height<=1080]+ba/"
-            "b[ext=mp4]/bv*+ba/b"
+            f"bv{max_res}[ext=mp4]{no_hevc}+ba[format_note*=original][ext=m4a]/"
+            f"bv{max_res}[ext=mp4]{no_hevc}+ba[ext=m4a]/"
+            f"bv{max_res}{no_hevc}+ba/"
+            f"b{max_res}[ext=mp4]{no_hevc}/"
+            f"b[ext=mp4]{no_hevc}/"
+            f"b{no_hevc}/"
+            f"bv*{max_res}{no_hevc}+ba/"
+            "bv*+ba/b"
         )
     else:
-        # Format déjà muxé en priorité ; repli vidéo seule uniquement si la plateforme n'offre que du DASH sans ffmpeg
-        fmt = "b[ext=mp4]/b/bv*[height<=720][ext=mp4]/bv*"
+        # Format déjà muxé non-HEVC en priorité ; repli vidéo seule uniquement si la plateforme n'offre que du DASH sans ffmpeg
+        fmt = (
+            f"b{max_res}[ext=mp4]{no_hevc}/"
+            f"b[ext=mp4]{no_hevc}/"
+            f"b{no_hevc}/"
+            f"bv*[height<=1280][ext=mp4]{no_hevc}/"
+            f"bv*{no_hevc}/"
+            "b[ext=mp4]/b/bv*"
+        )
     opts: dict[str, object] = {
         "format": fmt,
         "quiet": True,

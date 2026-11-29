@@ -1,7 +1,15 @@
+"""PySide6 desktop client GUI for ScreenPop.
+
+Provides a dark, responsive interface (with automatic scrolling and layout adaptation for
+small/low-resolution screens) to connect to a ScreenPop relay server, calibrate the PC
+frosted-glass overlay, control live video volume, configure optional Android TV / Shield
+delivery, monitor connected users, and apply one-click GitHub updates.
+"""
+
 import sys
 
-# Contournement Python 3.15 (PEP 810) + PySide6/shiboken6 :
-# le hook d'import de shiboken6 casse les lazy imports de la stdlib (ex: asyncio -> ThreadPoolExecutor)
+# Workaround for Python 3.15 (PEP 810) + PySide6/shiboken6:
+# shiboken6's import hook breaks stdlib lazy imports (e.g. asyncio -> ThreadPoolExecutor)
 if hasattr(sys, "set_lazy_imports_filter"):
     sys.set_lazy_imports_filter(lambda *args: False)
 
@@ -9,6 +17,7 @@ import asyncio
 from concurrent.futures.thread import ThreadPoolExecutor
 import datetime
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -33,6 +42,7 @@ from bot import (
 from updater import UpdateInfo, apply_update, check_for_updates
 
 OVERLAY_SCRIPT = PROJECT_DIR / "pc_overlay.py"
+LOGO_PATH = PROJECT_DIR / "assets" / "logo.png"
 DEFAULT_TEST_IMAGE = "https://picsum.photos/640/360"
 DEFAULT_TEST_VIDEO = "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4"
 
@@ -53,6 +63,27 @@ QMainWindow, QWidget#Root {
 QScrollArea {
     background: transparent;
     border: none;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: #3f4147;
+    min-height: 28px;
+    border-radius: 4px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #52555d;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+QFrame#UpdateBanner {
+    background-color: rgba(88, 101, 242, 32);
+    border: 1px solid rgba(88, 101, 242, 130);
+    border-radius: 10px;
 }
 QFrame.Card {
     background-color: #2b2d31;
@@ -149,7 +180,7 @@ QSlider::handle:horizontal {
 
 
 class ToggleSwitch(QtWidgets.QCheckBox):
-    """Interrupteur ON/OFF moderne."""
+    """Modern animated-style pill toggle switch."""
 
     def __init__(self, checked: bool = False, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -182,19 +213,26 @@ class ToggleSwitch(QtWidgets.QCheckBox):
 
 
 class AppSignals(QtCore.QObject):
+    """Thread-safe Qt signals bridging background asyncio/worker threads with the UI."""
+
     log_signal = QtCore.Signal(str)
     status_signal = QtCore.Signal(str, str)
     pc_display_signal = QtCore.Signal(object, bool)
     calibration_signal = QtCore.Signal(dict)
     presence_signal = QtCore.Signal(list)
-    update_check_signal = QtCore.Signal(object, bool)
-    update_done_signal = QtCore.Signal(bool, str)
+    update_found_signal = QtCore.Signal(object)
+    update_check_done_signal = QtCore.Signal(str)
+    update_applied_signal = QtCore.Signal(bool, str)
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    """Main responsive configuration and status window for the ScreenPop client."""
+
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("ScreenPop")
+        if LOGO_PATH.exists():
+            self.setWindowIcon(QtGui.QIcon(str(LOGO_PATH)))
 
         self.config: BotConfig = load_config_from_env()
         self.config.app_mode = "client"
@@ -205,8 +243,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.signals.pc_display_signal.connect(self._handle_pc_display)
         self.signals.calibration_signal.connect(self._apply_calibration)
         self.signals.presence_signal.connect(self._update_presence_ui)
-        self.signals.update_check_signal.connect(self._on_update_check_result)
-        self.signals.update_done_signal.connect(self._on_update_finished)
+        self.signals.update_found_signal.connect(self._on_update_found)
+        self.signals.update_check_done_signal.connect(self._on_update_check_done)
+        self.signals.update_applied_signal.connect(self._on_update_applied)
 
         self._overlay_proc: subprocess.Popen[bytes] | None = None
         self._calib_proc: subprocess.Popen[str] | None = None
@@ -217,53 +256,80 @@ class MainWindow(QtWidgets.QMainWindow):
         self._updating = False
         self._test_temp_dir = Path(tempfile.mkdtemp(prefix="screenpop-ui-"))
 
+        screen = QtGui.QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QtCore.QRect(0, 0, 1280, 720)
+        self._is_compact_screen = geo.width() < 1100 or geo.height() < 760
+
         self._build_ui()
         self._sync_ui_from_config()
         self._update_status("stopped", "Déconnecté")
         self._append_log("Prêt. Renseigne le serveur puis clique sur « Se connecter ».")
 
-        # Empêche de rétrécir la fenêtre au point de couper les contrôles
-        min_hint = self.centralWidget().minimumSizeHint()
-        min_w = max(680, min_hint.width())
-        min_h = max(650, min_hint.height())
+        # Adapt window size and minimum bounds cleanly for small / low-resolution screens
+        avail_w = max(480, geo.width())
+        avail_h = max(420, geo.height())
+        min_w = min(500, avail_w - 20)
+        min_h = min(440, avail_h - 40)
         self.setMinimumSize(min_w, min_h)
-        self.resize(max(720, min_w), max(690, min_h))
 
-        # Vérifie silencieusement s'il existe une mise à jour sur GitHub après le démarrage
-        QtCore.QTimer.singleShot(1500, lambda: self._check_updates(manual=False))
+        target_w = min(720, avail_w - 36)
+        target_h = min(720, avail_h - 56)
+        self.resize(max(min_w, target_w), max(min_h, target_h))
+
+        # Keep window centered inside available screen geometry
+        x = geo.left() + max(0, (avail_w - self.width()) // 2)
+        y = geo.top() + max(0, (avail_h - self.height()) // 2)
+        self.move(x, y)
+
+        QtCore.QTimer.singleShot(2000, lambda: self._check_updates_async(manual=False))
 
     def _build_ui(self) -> None:
         root = QtWidgets.QWidget()
         root.setObjectName("Root")
         self.setCentralWidget(root)
 
-        main_layout = QtWidgets.QVBoxLayout(root)
-        main_layout.setContentsMargins(18, 16, 18, 16)
-        main_layout.setSpacing(12)
+        pad = 12 if self._is_compact_screen else 16
+        outer_layout = QtWidgets.QVBoxLayout(root)
+        outer_layout.setContentsMargins(pad, pad, pad, pad)
+        outer_layout.setSpacing(10)
 
-        # --- En-tête + bouton Se connecter / Déconnecter ---
+        # --- Top header pinned outside scroll area ---
         power_card = QtWidgets.QFrame()
         power_card.setProperty("class", "Card")
         power_card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
         power_layout = QtWidgets.QHBoxLayout(power_card)
-        power_layout.setContentsMargins(16, 12, 16, 12)
+        power_layout.setContentsMargins(14, 10, 14, 10)
+        power_layout.setSpacing(10)
+
+        if LOGO_PATH.exists():
+            logo_lbl = QtWidgets.QLabel()
+            logo_pm = QtGui.QPixmap(str(LOGO_PATH)).scaled(
+                36,
+                36,
+                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                QtCore.Qt.TransformationMode.SmoothTransformation,
+            )
+            logo_lbl.setPixmap(logo_pm)
+            logo_lbl.setFixedSize(36, 36)
+            power_layout.addWidget(logo_lbl)
 
         title_col = QtWidgets.QVBoxLayout()
-        title_col.setSpacing(3)
+        title_col.setSpacing(2)
         app_title = QtWidgets.QLabel("ScreenPop")
-        app_title.setStyleSheet("font-size: 19px; font-weight: 700; color: #ffffff;")
+        app_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #ffffff;")
         self.status_label = QtWidgets.QLabel("● Déconnecté")
-        self.status_label.setStyleSheet("font-size: 13px; font-weight: 600; color: #949ba4;")
+        self.status_label.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #949ba4;")
         title_col.addWidget(app_title)
         title_col.addWidget(self.status_label)
 
-        self.check_update_btn = QtWidgets.QPushButton("🔄")
-        self.check_update_btn.setToolTip("Vérifier les mises à jour sur GitHub")
-        self.check_update_btn.setFixedSize(40, 40)
-        self.check_update_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.check_update_btn.clicked.connect(lambda: self._check_updates(manual=True))
+        self.update_check_btn = QtWidgets.QPushButton("🔄")
+        self.update_check_btn.setFixedSize(38, 38)
+        self.update_check_btn.setToolTip("Vérifier les mises à jour sur GitHub")
+        self.update_check_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.update_check_btn.setStyleSheet("padding: 0px; font-size: 15px;")
+        self.update_check_btn.clicked.connect(lambda: self._check_updates_async(manual=True))
 
         self.power_btn = QtWidgets.QPushButton("▶  Se connecter")
         self.power_btn.setObjectName("PowerButton")
@@ -272,49 +338,58 @@ class MainWindow(QtWidgets.QMainWindow):
         self.power_btn.clicked.connect(self._toggle_connection)
 
         power_layout.addLayout(title_col, stretch=1)
-        power_layout.addWidget(self.check_update_btn)
+        power_layout.addWidget(self.update_check_btn)
         power_layout.addWidget(self.power_btn)
-        main_layout.addWidget(power_card)
+        outer_layout.addWidget(power_card)
 
-        # --- Bannière de mise à jour (cachée par défaut) ---
+        # --- Optional update notification banner (hidden until an update is detected) ---
         self.update_banner = QtWidgets.QFrame()
-        self.update_banner.setStyleSheet(
-            "QFrame { background-color: rgba(88, 101, 242, 42); "
-            "border: 1px solid rgba(88, 101, 242, 160); border-radius: 10px; }"
-        )
+        self.update_banner.setObjectName("UpdateBanner")
         self.update_banner.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
-        upd_layout = QtWidgets.QHBoxLayout(self.update_banner)
-        upd_layout.setContentsMargins(12, 8, 12, 8)
-        upd_layout.setSpacing(10)
-
-        self.update_label = QtWidgets.QLabel("✨ Une mise à jour de ScreenPop est disponible !")
-        self.update_label.setStyleSheet(
-            "color: #ffffff; font-size: 12.5px; font-weight: 600; background: transparent; border: none;"
+        banner_layout = QtWidgets.QHBoxLayout(self.update_banner)
+        banner_layout.setContentsMargins(12, 8, 12, 8)
+        banner_layout.setSpacing(8)
+        self.update_banner_label = QtWidgets.QLabel("Mise à jour disponible")
+        self.update_banner_label.setWordWrap(True)
+        self.update_banner_label.setStyleSheet("color: #e3e5ff; font-size: 12px; font-weight: 600;")
+        self.update_apply_btn = QtWidgets.QPushButton("⬇ Mettre à jour")
+        self.update_apply_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.update_apply_btn.setStyleSheet(
+            "background-color: #5865f2; color: #ffffff; padding: 6px 12px; font-size: 12px;"
         )
-        self.update_now_btn = QtWidgets.QPushButton("⬇ Mettre à jour & redémarrer")
-        self.update_now_btn.setStyleSheet(
-            "background-color: #5865f2; color: #ffffff; padding: 6px 12px;"
-        )
-        self.update_now_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.update_now_btn.clicked.connect(self._start_update)
-
-        upd_layout.addWidget(self.update_label, stretch=1)
-        upd_layout.addWidget(self.update_now_btn)
+        self.update_apply_btn.clicked.connect(self._apply_update_async)
+        banner_layout.addWidget(self.update_banner_label, stretch=1)
+        banner_layout.addWidget(self.update_apply_btn)
         self.update_banner.hide()
-        main_layout.addWidget(self.update_banner)
+        outer_layout.addWidget(self.update_banner)
 
-        # --- Connexion au serveur (simple et clair) ---
+        # --- Scrollable body so small / HiDPI screens never clip controls ---
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer_layout.addWidget(scroll, stretch=1)
+
+        content = QtWidgets.QWidget()
+        content.setStyleSheet("background: transparent;")
+        scroll.setWidget(content)
+
+        main_layout = QtWidgets.QVBoxLayout(content)
+        main_layout.setContentsMargins(0, 0, 4, 0)
+        main_layout.setSpacing(10)
+
+        # --- Server connection card ---
         server_card = QtWidgets.QFrame()
         server_card.setProperty("class", "Card")
         server_card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
         server_layout = QtWidgets.QGridLayout(server_card)
-        server_layout.setContentsMargins(14, 12, 14, 12)
+        server_layout.setContentsMargins(14, 10, 14, 10)
         server_layout.setHorizontalSpacing(10)
-        server_layout.setVerticalSpacing(8)
+        server_layout.setVerticalSpacing(7)
 
         lbl_addr = QtWidgets.QLabel("Serveur :")
         lbl_addr.setProperty("class", "Hint")
@@ -346,28 +421,25 @@ class MainWindow(QtWidgets.QMainWindow):
         lbl_name.setProperty("class", "Hint")
         self.client_name_edit = QtWidgets.QLineEdit()
         self.client_name_edit.setPlaceholderText(socket.gethostname())
-        self.client_name_edit.setFixedWidth(160)
         self.client_name_edit.editingFinished.connect(self._on_name_changed)
-
-        pw_row.addSpacing(8)
-        pw_row.addWidget(lbl_name)
-        pw_row.addWidget(self.client_name_edit)
 
         server_layout.addWidget(lbl_addr, 0, 0)
         server_layout.addWidget(self.client_url_edit, 0, 1)
         server_layout.addWidget(lbl_pw, 1, 0)
         server_layout.addLayout(pw_row, 1, 1)
+        server_layout.addWidget(lbl_name, 2, 0)
+        server_layout.addWidget(self.client_name_edit, 2, 1)
         server_layout.setColumnStretch(1, 1)
         main_layout.addWidget(server_card)
 
-        # --- Qui a ScreenPop allumé en direct ---
+        # --- Live online presence bar ---
         presence_card = QtWidgets.QFrame()
         presence_card.setProperty("class", "Card")
         presence_card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
         presence_layout = QtWidgets.QHBoxLayout(presence_card)
-        presence_layout.setContentsMargins(14, 9, 14, 9)
+        presence_layout.setContentsMargins(14, 8, 14, 8)
         presence_layout.setSpacing(8)
 
         self.presence_title = QtWidgets.QLabel("👥 En ligne (0) :")
@@ -386,22 +458,26 @@ class MainWindow(QtWidgets.QMainWindow):
         presence_layout.addStretch()
         main_layout.addWidget(presence_card)
 
-        # --- Cibles d'affichage (PC & Android TV / Shield) ---
+        # --- Display targets (PC & Android TV / Shield) ---
         targets_header = QtWidgets.QLabel("OÙ AFFICHER LES MÉDIAS")
         targets_header.setProperty("class", "SectionTitle")
         main_layout.addWidget(targets_header)
 
-        targets_row = QtWidgets.QHBoxLayout()
-        targets_row.setSpacing(12)
+        targets_layout: QtWidgets.QBoxLayout
+        if self._is_compact_screen:
+            targets_layout = QtWidgets.QVBoxLayout()
+        else:
+            targets_layout = QtWidgets.QHBoxLayout()
+        targets_layout.setSpacing(10)
 
-        # Carte TV / Shield
+        # TV / Shield card
         shield_card = QtWidgets.QFrame()
         shield_card.setProperty("class", "Card")
         shield_card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
         shield_layout = QtWidgets.QVBoxLayout(shield_card)
-        shield_layout.setContentsMargins(14, 12, 14, 12)
+        shield_layout.setContentsMargins(14, 10, 14, 10)
         shield_layout.setSpacing(8)
 
         shield_top = QtWidgets.QHBoxLayout()
@@ -428,16 +504,15 @@ class MainWindow(QtWidgets.QMainWindow):
         shield_layout.addLayout(shield_top)
         shield_layout.addLayout(shield_ip_row)
         shield_layout.addWidget(shield_hint)
-        shield_layout.addStretch()
 
-        # Carte PC (jamais écrasée au redimensionnement)
+        # PC card
         pc_card = QtWidgets.QFrame()
         pc_card.setProperty("class", "Card")
         pc_card.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
         )
         pc_layout = QtWidgets.QVBoxLayout(pc_card)
-        pc_layout.setContentsMargins(14, 12, 14, 12)
+        pc_layout.setContentsMargins(14, 10, 14, 10)
         pc_layout.setSpacing(8)
 
         pc_top = QtWidgets.QHBoxLayout()
@@ -473,7 +548,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lbl_w = QtWidgets.QLabel("L :")
         lbl_w.setProperty("class", "Hint")
         self.pc_w_spin = QtWidgets.QSpinBox()
-        self.pc_w_spin.setRange(220, 1400)
+        self.pc_w_spin.setRange(160, 1400)
         self.pc_w_spin.setSingleStep(20)
         self.pc_w_spin.setSuffix(" px")
         self.pc_w_spin.valueChanged.connect(self._on_settings_changed)
@@ -481,7 +556,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lbl_h = QtWidgets.QLabel("H :")
         lbl_h.setProperty("class", "Hint")
         self.pc_h_spin = QtWidgets.QSpinBox()
-        self.pc_h_spin.setRange(160, 1000)
+        self.pc_h_spin.setRange(120, 1000)
         self.pc_h_spin.setSingleStep(20)
         self.pc_h_spin.setSuffix(" px")
         self.pc_h_spin.valueChanged.connect(self._on_settings_changed)
@@ -518,11 +593,15 @@ class MainWindow(QtWidgets.QMainWindow):
         pc_layout.addLayout(calib_row)
         pc_layout.addWidget(self.pc_calib_label)
 
-        targets_row.addWidget(shield_card, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
-        targets_row.addWidget(pc_card, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
-        main_layout.addLayout(targets_row)
+        if self._is_compact_screen:
+            targets_layout.addWidget(pc_card)
+            targets_layout.addWidget(shield_card)
+        else:
+            targets_layout.addWidget(shield_card, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
+            targets_layout.addWidget(pc_card, stretch=1, alignment=QtCore.Qt.AlignmentFlag.AlignTop)
+        main_layout.addLayout(targets_layout)
 
-        # --- Réglages rapides & Tests ---
+        # --- Quick settings & manual tests ---
         settings_card = QtWidgets.QFrame()
         settings_card.setProperty("class", "Card")
         settings_card.setSizePolicy(
@@ -530,10 +609,10 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         settings_layout = QtWidgets.QVBoxLayout(settings_card)
         settings_layout.setContentsMargins(14, 10, 14, 10)
-        settings_layout.setSpacing(10)
+        settings_layout.setSpacing(8)
 
         row1 = QtWidgets.QHBoxLayout()
-        row1.setSpacing(8)
+        row1.setSpacing(6)
 
         lbl_photo = QtWidgets.QLabel("Photo / GIF (s) :")
         self.photo_sec_spin = QtWidgets.QSpinBox()
@@ -545,26 +624,30 @@ class MainWindow(QtWidgets.QMainWindow):
 
         lbl_corner = QtWidgets.QLabel("Coin :")
         self.corner_combo = QtWidgets.QComboBox()
-        self.corner_combo.setMinimumWidth(145)
+        self.corner_combo.setMinimumWidth(120)
         for value, label in CORNER_OPTIONS:
             self.corner_combo.addItem(label, value)
         self.corner_combo.currentIndexChanged.connect(self._on_settings_changed)
 
         row1.addWidget(lbl_photo)
         row1.addWidget(self.photo_sec_spin)
-        row1.addSpacing(8)
-        row1.addWidget(lbl_vid_hint)
-        row1.addSpacing(8)
+        if not self._is_compact_screen:
+            row1.addSpacing(6)
+            row1.addWidget(lbl_vid_hint)
+        row1.addSpacing(6)
         row1.addWidget(lbl_corner)
         row1.addWidget(self.corner_combo, stretch=1)
 
         row2 = QtWidgets.QHBoxLayout()
-        row2.setSpacing(8)
-        self.test_img_btn = QtWidgets.QPushButton("🧪 Tester Photo")
+        row2.setSpacing(6)
+        self.test_img_btn = QtWidgets.QPushButton("🧪 Photo")
+        self.test_img_btn.setToolTip("Afficher une photo de test")
         self.test_img_btn.clicked.connect(lambda: self._run_test("image"))
-        self.test_vid_btn = QtWidgets.QPushButton("🎬 Tester Vidéo")
+        self.test_vid_btn = QtWidgets.QPushButton("🎬 Vidéo")
+        self.test_vid_btn.setToolTip("Afficher une vidéo de test")
         self.test_vid_btn.clicked.connect(lambda: self._run_test("video"))
-        self.close_overlay_btn = QtWidgets.QPushButton("⏹ Fermer l'overlay")
+        self.close_overlay_btn = QtWidgets.QPushButton("⏹ Fermer")
+        self.close_overlay_btn.setToolTip("Fermer l'overlay en cours")
         self.close_overlay_btn.clicked.connect(self._manual_close_overlay)
         row2.addWidget(self.test_img_btn)
         row2.addWidget(self.test_vid_btn)
@@ -575,7 +658,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings_layout.addLayout(row2)
         main_layout.addWidget(settings_card)
 
-        # --- Journal en direct ---
+        # --- Live activity log ---
         log_header = QtWidgets.QHBoxLayout()
         log_title = QtWidgets.QLabel("JOURNAL EN DIRECT")
         log_title.setProperty("class", "SectionTitle")
@@ -589,8 +672,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.log_view = QtWidgets.QPlainTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMinimumHeight(100)
-        self.log_view.setMaximumBlockCount(400)
+        self.log_view.setMinimumHeight(90 if self._is_compact_screen else 110)
+        self.log_view.setMaximumBlockCount(250)
         main_layout.addWidget(self.log_view, stretch=1)
 
     def _toggle_pw_visibility(self, visible: bool) -> None:
@@ -706,16 +789,17 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         self.presence_empty_label.hide()
-        for name in users[:8]:
+        max_pills = 4 if self._is_compact_screen else 6
+        for name in users[:max_pills]:
             pill = QtWidgets.QLabel(f"● {name}")
             pill.setStyleSheet(
                 "background-color: rgba(35, 165, 90, 42); color: #7ee787; "
                 "border: 1px solid rgba(35, 165, 90, 120); border-radius: 10px; "
-                "padding: 2px 9px; font-size: 12px; font-weight: 600;"
+                "padding: 2px 8px; font-size: 12px; font-weight: 600;"
             )
             self.presence_pills_layout.addWidget(pill)
-        if len(users) > 8:
-            extra = QtWidgets.QLabel(f"+{len(users) - 8}")
+        if len(users) > max_pills:
+            extra = QtWidgets.QLabel(f"+{len(users) - max_pills}")
             extra.setProperty("class", "Hint")
             self.presence_pills_layout.addWidget(extra)
 
@@ -866,16 +950,109 @@ class MainWindow(QtWidgets.QMainWindow):
             self._append_log(f"Impossible de sauvegarder .env : {exc}")
 
     def _reset_pc_position(self) -> None:
+        """Reset PC overlay size and position to a screen-proportional default."""
+        screen = QtGui.QGuiApplication.primaryScreen()
+        geo = screen.availableGeometry() if screen else QtCore.QRect(0, 0, 1920, 1080)
+        default_w = min(380, max(200, int(geo.width() * 0.28)))
+        default_h = min(300, max(150, int(geo.height() * 0.36)))
         self.config.pc_overlay_x = None
         self.config.pc_overlay_y = None
-        self.config.pc_overlay_width = 380
-        self.config.pc_overlay_height = 300
+        self.config.pc_overlay_width = default_w
+        self.config.pc_overlay_height = default_h
         self._sync_ui_from_config()
         try:
             save_ui_settings_to_env(self.config)
         except OSError as exc:
             self._append_log(f"Impossible de sauvegarder .env : {exc}")
-        self._append_log("Taille et position PC réinitialisées par défaut (380×300 px, coin auto).")
+        self._append_log(
+            f"Taille et position PC réinitialisées ({default_w}×{default_h} px, coin auto)."
+        )
+
+    def _check_updates_async(self, manual: bool = False) -> None:
+        """Check GitHub for a newer commit in a background thread."""
+        if self._updating:
+            return
+        if manual:
+            self.update_check_btn.setEnabled(False)
+            self._append_log("Vérification des mises à jour sur GitHub...")
+
+        def _worker() -> None:
+            try:
+                info = check_for_updates()
+                if info.available:
+                    self.signals.update_found_signal.emit(info)
+                elif manual:
+                    self.signals.update_check_done_signal.emit(
+                        f"ScreenPop est déjà à jour ({info.remote_sha[:7]})."
+                    )
+            except Exception as exc:
+                if manual:
+                    self.signals.update_check_done_signal.emit(
+                        f"Impossible de vérifier les mises à jour : {exc}"
+                    )
+            finally:
+                if manual:
+                    self.signals.update_check_done_signal.emit("")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_found(self, info: UpdateInfo) -> None:
+        self.update_check_btn.setEnabled(True)
+        short = info.remote_sha[:7]
+        summary = f" — « {info.commit_message} »" if info.commit_message else ""
+        self.update_banner_label.setText(f"Nouvelle mise à jour disponible ({short}){summary}")
+        self.update_banner.show()
+        self._append_log(f"Mise à jour disponible ({short}){summary}")
+
+    def _on_update_check_done(self, message: str) -> None:
+        self.update_check_btn.setEnabled(True)
+        if message:
+            self._append_log(message)
+
+    def _apply_update_async(self) -> None:
+        """Download and install the latest GitHub revision, then restart ScreenPop."""
+        if self._updating:
+            return
+        self._updating = True
+        self.update_apply_btn.setEnabled(False)
+        self.update_check_btn.setEnabled(False)
+        self.update_apply_btn.setText("⏳ Mise à jour...")
+
+        def _worker() -> None:
+            try:
+                sha = apply_update(log_cb=lambda m: self.signals.log_signal.emit(m))
+                self.signals.update_applied_signal.emit(True, sha)
+            except Exception as exc:
+                self.signals.update_applied_signal.emit(False, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_applied(self, ok: bool, detail: str) -> None:
+        self._updating = False
+        if not ok:
+            self.update_apply_btn.setEnabled(True)
+            self.update_check_btn.setEnabled(True)
+            self.update_apply_btn.setText("⬇ Mettre à jour")
+            self._append_log(f"Échec de la mise à jour : {detail}")
+            return
+
+        self._append_log(f"Mise à jour installée ({detail[:7]}). Redémarrage de ScreenPop...")
+        self.update_banner_label.setText("Mise à jour terminée ! Redémarrage...")
+        QtCore.QTimer.singleShot(700, self._restart_app)
+
+    def _restart_app(self) -> None:
+        """Cleanly spawn a fresh ScreenPop instance and close the current window."""
+        try:
+            subprocess.Popen(
+                [sys.executable, str(PROJECT_DIR / "gui.py")],
+                cwd=str(PROJECT_DIR),
+                env=os.environ.copy(),
+                **self._subprocess_kwargs(),
+            )
+        except Exception as exc:
+            self._append_log(f"Relance automatique impossible ({exc}) : redémarre ScreenPop manuellement.")
+            return
+        self.close()
 
     def _manual_close_overlay(self) -> None:
         if self._overlay_proc and self._overlay_proc.poll() is None:
@@ -887,7 +1064,11 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             suffix = payload.file_path.suffix or ".bin"
             overlay_file = self._test_temp_dir / f"overlay-{uuid.uuid4().hex}{suffix}"
-            shutil.copy2(payload.file_path, overlay_file)
+            try:
+                # Zero-copy hardlink avoids duplicating large videos on disk
+                os.link(payload.file_path, overlay_file)
+            except OSError:
+                shutil.copy2(payload.file_path, overlay_file)
             if cleanup_file:
                 try:
                     payload.file_path.unlink(missing_ok=True)
@@ -938,97 +1119,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self._append_log(f"Impossible d'ouvrir l'overlay PC : {exc}")
             if payload.done_callback is not None:
                 payload.done_callback()
-
-    def _check_updates(self, manual: bool = False) -> None:
-        if self._updating:
-            return
-        if manual:
-            self.check_update_btn.setEnabled(False)
-            self._append_log("Vérification des mises à jour sur GitHub...")
-
-        def _worker() -> None:
-            try:
-                info = check_for_updates()
-                self.signals.update_check_signal.emit(info, manual)
-            except Exception as exc:
-                self.signals.update_check_signal.emit(exc, manual)
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_update_check_result(self, result: object, manual: bool) -> None:
-        self.check_update_btn.setEnabled(True)
-        if isinstance(result, Exception):
-            if manual:
-                self._append_log(f"Impossible de vérifier les mises à jour : {result}")
-            return
-        if not isinstance(result, UpdateInfo):
-            return
-
-        if result.available:
-            msg = result.commit_message
-            if len(msg) > 48:
-                msg = msg[:47] + "…"
-            summary = f"✨ Mise à jour disponible ({result.remote_sha[:7]})"
-            if msg:
-                summary += f" : « {msg} »"
-            self.update_label.setText(summary)
-            self.update_banner.show()
-            if manual:
-                self._append_log(summary)
-        else:
-            self.update_banner.hide()
-            if manual:
-                self._append_log(f"ScreenPop est déjà à jour ({result.remote_sha[:7]}).")
-
-    def _start_update(self) -> None:
-        if self._updating:
-            return
-        self._updating = True
-        self.update_now_btn.setEnabled(False)
-        self.check_update_btn.setEnabled(False)
-        self.update_now_btn.setText("⏳ Mise à jour en cours...")
-        self._append_log("Démarrage de la mise à jour de ScreenPop...")
-
-        def _worker() -> None:
-            try:
-                sha = apply_update(log_cb=lambda m: self.signals.log_signal.emit(m))
-                self.signals.update_done_signal.emit(True, sha)
-            except Exception as exc:
-                self.signals.update_done_signal.emit(False, str(exc))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_update_finished(self, ok: bool, detail: str) -> None:
-        self._updating = False
-        if not ok:
-            self.update_now_btn.setEnabled(True)
-            self.check_update_btn.setEnabled(True)
-            self.update_now_btn.setText("⬇ Mettre à jour & redémarrer")
-            self._append_log(f"Erreur de mise à jour : {detail}")
-            return
-
-        self._append_log("Mise à jour terminée ! Redémarrage de ScreenPop...")
-        self._stop_overlay_process()
-        self._stop_calib_process()
-        if self._client and self._loop and self._loop.is_running():
-            fut = asyncio.run_coroutine_threadsafe(self._client.stop(), self._loop)
-            try:
-                fut.result(timeout=2)
-            except Exception:
-                pass
-
-        try:
-            subprocess.Popen(
-                [sys.executable, str(PROJECT_DIR / "gui.py")],
-                cwd=str(PROJECT_DIR),
-                **self._subprocess_kwargs(),
-            )
-        except Exception as exc:
-            self._append_log(f"Redémarrage automatique impossible ({exc}) — relance ScreenPop manuellement.")
-            self.update_now_btn.setText("✓ Mis à jour (relance l'appli)")
-            return
-
-        QtWidgets.QApplication.quit()
 
     def _toggle_connection(self) -> None:
         if self._running:
@@ -1167,8 +1257,21 @@ class MainWindow(QtWidgets.QMainWindow):
 
 
 def main() -> None:
+    """Launch the ScreenPop desktop application."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ScreenPop.Client")
+        except Exception:
+            pass
+
     app = QtWidgets.QApplication([])
     app.setApplicationName("ScreenPop")
+    app.setApplicationDisplayName("ScreenPop")
+    app.setDesktopFileName("ScreenPop")
+    if LOGO_PATH.exists():
+        app.setWindowIcon(QtGui.QIcon(str(LOGO_PATH)))
     app.setStyleSheet(DARK_STYLESHEET)
 
     window = MainWindow()

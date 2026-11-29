@@ -38,8 +38,8 @@ IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
 GIF_EXTENSIONS = (".gif",)
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts", ".m3u8", ".mpd")
 VALID_CORNERS = {"top_start", "top_end", "bottom_start", "bottom_end"}
-MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 Mo max pour la sécurité des clients
-MAX_PARALLEL_DOWNLOADS = 3  # Préchargement des médias en file pendant l'affichage du précédent
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB client safety limit
+MAX_PARALLEL_DOWNLOADS = 2  # Gentle prefetch concurrency for low-end PCs
 SHIELD_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3)
 SHIELD_RETRY_DELAY = 60.0  # Pause des envois TV après une TV injoignable (secondes)
 DISPLAY_GAP_SECONDS = 0.4  # Petit temps mort entre deux médias affichés
@@ -534,37 +534,42 @@ def normalize_reel_url(url: str) -> str:
 
 
 def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
-    """Build yt-dlp options that exclude HEVC/H.265, cap resolution to 1080p, and prefer original audio."""
+    """Build yt-dlp options that exclude HEVC/H.265, prefer lightweight 720p H.264, and fall back to 1080p."""
     # Exclude HEVC/H.265 (e.g. TikTok bytevc1), which stock Fedora FFmpeg and Windows without HEVC extension cannot decode
     no_hevc = "[vcodec!*=hev][vcodec!*=hvc][vcodec!*=265]"
-    # Allow both 1080p landscape (1920x1080) and portrait (1080x1920) while skipping 4K streams
-    max_res = "[width<=1920][height<=1920]"
+    # Prefer 720p (both 1280x720 landscape and 720x1280 portrait) for fast, low-CPU decoding on small overlays,
+    # falling back to 1080p (1920x1080 / 1080x1920) when no 720p stream is available
+    hd720 = "[width<=1280][height<=1280]"
+    hd1080 = "[width<=1920][height<=1920]"
     if allow_merge and shutil.which("ffmpeg"):
-        # 1) Separate DASH streams (YouTube Shorts / Instagram) merged into MP4 with original audio preferred
-        # 2) Pre-muxed non-HEVC streams (e.g. TikTok H.264 + AAC without watermark)
-        # 3) Broad fallback
         fmt = (
-            f"bv{max_res}[ext=mp4]{no_hevc}+ba[format_note*=original][ext=m4a]/"
-            f"bv{max_res}[ext=mp4]{no_hevc}+ba[ext=m4a]/"
-            f"bv{max_res}{no_hevc}+ba/"
-            f"b{max_res}[ext=mp4]{no_hevc}/"
+            f"bv{hd720}[ext=mp4]{no_hevc}+ba[format_note*=original][ext=m4a]/"
+            f"bv{hd720}[ext=mp4]{no_hevc}+ba[ext=m4a]/"
+            f"bv{hd720}{no_hevc}+ba/"
+            f"b{hd720}[ext=mp4]{no_hevc}/"
+            f"bv{hd1080}[ext=mp4]{no_hevc}+ba[format_note*=original][ext=m4a]/"
+            f"bv{hd1080}[ext=mp4]{no_hevc}+ba[ext=m4a]/"
+            f"bv{hd1080}{no_hevc}+ba/"
+            f"b{hd1080}[ext=mp4]{no_hevc}/"
             f"b[ext=mp4]{no_hevc}/"
             f"b{no_hevc}/"
-            f"bv*{max_res}{no_hevc}+ba/"
+            f"bv*{hd1080}{no_hevc}+ba/"
             "bv*+ba/b"
         )
     else:
         # Prefer pre-muxed non-HEVC MP4; fall back to video-only only if the platform exposes DASH without ffmpeg
         fmt = (
-            f"b{max_res}[ext=mp4]{no_hevc}/"
+            f"b{hd720}[ext=mp4]{no_hevc}/"
+            f"b{hd1080}[ext=mp4]{no_hevc}/"
             f"b[ext=mp4]{no_hevc}/"
             f"b{no_hevc}/"
-            f"bv*[height<=1280][ext=mp4]{no_hevc}/"
+            f"bv*{hd720}[ext=mp4]{no_hevc}/"
             f"bv*{no_hevc}/"
             "b[ext=mp4]/b/bv*"
         )
     opts: dict[str, object] = {
         "format": fmt,
+        "format_sort": ["vcodec:h264", "acodec:aac"],
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,

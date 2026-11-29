@@ -1,8 +1,8 @@
-"""Processus indépendant pour l'overlay PC (effet glass flouté ajusté au média + calibration).
+"""Standalone PC overlay subprocess with frosted-glass framing and visual calibration.
 
-Modes :
-  1. Affichage : pc_overlay.py --type image|gif|video --file ... --width 380 --height 300 [--x X --y Y]
-  2. Calibration : pc_overlay.py --calibrate --width 380 --height 300 [--x X --y Y] --corner bottom_end
+Modes:
+  1. Display:     pc_overlay.py --type image|gif|gifv|video --file ... --width 380 --height 300 [--x X --y Y]
+  2. Calibration: pc_overlay.py --calibrate --width 380 --height 300 [--x X --y Y] --corner bottom_end
 """
 
 import sys
@@ -16,35 +16,80 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtMultimedia, QtWidgets
 
-MIN_W, MIN_H = 220, 160
+MIN_W, MIN_H = 160, 120
 MAX_W, MAX_H = 1400, 1000
 FRAME_PAD = 5
 HEADER_H = 22
 HEADER_GAP = 4
+VIDEO_MAX_FPS = 30
+VIDEO_FRAME_INTERVAL = 1.0 / VIDEO_MAX_FPS
+LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo.png"
 
 
-def compute_corner_position(corner: str, width: int, height: int, margin: int = 20) -> tuple[int, int]:
-    screen = QtGui.QGuiApplication.primaryScreen()
-    if not screen:
-        return margin, margin
-    geo = screen.availableGeometry()
+def get_target_screen_geometry(
+    pos_x: int | None = None, pos_y: int | None = None
+) -> QtCore.QRect:
+    """Return the available geometry of the screen containing `(pos_x, pos_y)`, or the primary screen."""
+    screen: QtGui.QScreen | None = None
+    if pos_x is not None and pos_y is not None:
+        screen = QtGui.QGuiApplication.screenAt(QtCore.QPoint(pos_x, pos_y))
+    if screen is None:
+        screen = QtGui.QGuiApplication.primaryScreen()
+    if screen is None:
+        return QtCore.QRect(0, 0, 1280, 720)
+    return screen.availableGeometry()
+
+
+def adaptive_screen_margin(geo: QtCore.QRect) -> int:
+    """Return a tighter screen edge margin on compact displays."""
+    return 10 if min(geo.width(), geo.height()) < 800 else 20
+
+
+def clamp_box_to_screen(
+    width: int, height: int, geo: QtCore.QRect, ratio: float = 0.86
+) -> tuple[int, int]:
+    """Clamp an overlay box so it never exceeds a safe fraction of the target screen."""
+    margin = adaptive_screen_margin(geo)
+    max_w = max(MIN_W, min(MAX_W, int(geo.width() * ratio), geo.width() - margin * 2))
+    max_h = max(MIN_H, min(MAX_H, int(geo.height() * ratio), geo.height() - margin * 2))
+    return max(MIN_W, min(max_w, width)), max(MIN_H, min(max_h, height))
+
+
+def clamp_point_to_screen(
+    x: int, y: int, width: int, height: int, geo: QtCore.QRect
+) -> tuple[int, int]:
+    """Ensure a window positioned at `(x, y)` stays fully visible inside `geo`."""
+    min_x = geo.left()
+    max_x = max(min_x, geo.right() - width + 1)
+    min_y = geo.top()
+    max_y = max(min_y, geo.bottom() - height + 1)
+    return max(min_x, min(x, max_x)), max(min_y, min(y, max_y))
+
+
+def compute_corner_position(
+    corner: str, width: int, height: int, margin: int | None = None
+) -> tuple[int, int]:
+    """Compute the top-left coordinates for snapping an overlay to a screen corner."""
+    geo = get_target_screen_geometry()
+    pad = adaptive_screen_margin(geo) if margin is None else margin
     if corner == "top_start":
-        return geo.left() + margin, geo.top() + margin
-    if corner == "top_end":
-        return geo.right() - width - margin, geo.top() + margin
-    if corner == "bottom_start":
-        return geo.left() + margin, geo.bottom() - height - margin
-    return geo.right() - width - margin, geo.bottom() - height - margin
+        x, y = geo.left() + pad, geo.top() + pad
+    elif corner == "top_end":
+        x, y = geo.right() - width - pad, geo.top() + pad
+    elif corner == "bottom_start":
+        x, y = geo.left() + pad, geo.bottom() - height - pad
+    else:
+        x, y = geo.right() - width - pad, geo.bottom() - height - pad
+    return clamp_point_to_screen(x, y, width, height, geo)
 
 
 def prefer_xwayland() -> None:
-    """Sous Linux/Wayland, force XWayland (xcb) : Wayland interdit de placer une fenêtre
-    aux coordonnées calibrées. Appliqué ici pour fonctionner même si la GUI n'a pas été
-    lancée via start.sh."""
+    """Force XWayland (`xcb`) on Linux/Wayland so calibrated window coordinates are respected."""
     if (
         sys.platform.startswith("linux")
         and os.environ.get("DISPLAY")
@@ -54,8 +99,7 @@ def prefer_xwayland() -> None:
 
 
 def pin_window_on_hyprland(pid: int) -> None:
-    """Épingle l'overlay sous Hyprland pour qu'il apparaisse sur le workspace actif
-    (et le suive si on change de workspace pendant l'affichage)."""
+    """Pin the overlay window on Hyprland so it stays visible across workspace switches."""
     if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         return
     hyprctl = shutil.which("hyprctl")
@@ -96,7 +140,7 @@ def pin_window_on_hyprland(pid: int) -> None:
 
 
 def rounded_pixmap(pixmap: QtGui.QPixmap, radius: int = 12) -> QtGui.QPixmap:
-    """Arrondit proprement les coins d'une image ou frame vidéo avec antialiasing."""
+    """Clip an image or video frame to antialiased rounded corners."""
     if pixmap.isNull():
         return pixmap
     out = QtGui.QPixmap(pixmap.size())
@@ -112,54 +156,142 @@ def rounded_pixmap(pixmap: QtGui.QPixmap, radius: int = 12) -> QtGui.QPixmap:
     return out
 
 
-def make_frosted_backdrop(source: QtGui.QPixmap, target_size: QtCore.QSize) -> QtGui.QPixmap:
-    """Crée un fond flouté effet verre dépoli en pur Qt (zéro dépendance externe)."""
+def make_frosted_backdrop(source: QtGui.QImage | QtGui.QPixmap, target_size: QtCore.QSize) -> QtGui.QPixmap:
+    """Generate a lightweight frosted-glass blurred backdrop in pure Qt (zero external dependencies)."""
     if source.isNull() or target_size.width() <= 0 or target_size.height() <= 0:
         return QtGui.QPixmap()
-    # Double passe de réduction/agrandissement lissé = flou gaussien rapide et fluide
+    # Two-pass smooth downscale/upscale approximates Gaussian blur at negligible CPU cost
     small = source.scaled(
-        22,
-        22,
+        20,
+        20,
         QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
         QtCore.Qt.TransformationMode.SmoothTransformation,
     )
     mid = small.scaled(
-        48,
-        48,
+        40,
+        40,
         QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
         QtCore.Qt.TransformationMode.SmoothTransformation,
     )
-    return mid.scaled(
+    out = mid.scaled(
         target_size,
         QtCore.Qt.AspectRatioMode.IgnoreAspectRatio,
         QtCore.Qt.TransformationMode.SmoothTransformation,
     )
+    return QtGui.QPixmap.fromImage(out) if isinstance(out, QtGui.QImage) else out
 
 
 def add_soft_text_shadow(widget: QtWidgets.QWidget) -> None:
-    """Ajoute une ombre discrète sous le texte pour rester lisible sur tout fond."""
+    """Attach a lightweight drop shadow to static calibration labels."""
     shadow = QtWidgets.QGraphicsDropShadowEffect(widget)
-    shadow.setBlurRadius(8)
+    shadow.setBlurRadius(6)
     shadow.setOffset(0, 1)
-    shadow.setColor(QtGui.QColor(0, 0, 0, 215))
+    shadow.setColor(QtGui.QColor(0, 0, 0, 200))
     widget.setGraphicsEffect(shadow)
 
 
+class ShadowLabel(QtWidgets.QLabel):
+    """Zero-FBO shadowed label avoiding expensive QGraphicsDropShadowEffect repaints during video."""
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        text = self.text()
+        if not text:
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing)
+        painter.setFont(self.font())
+        rect = self.contentsRect()
+        flags = int(self.alignment()) | (
+            int(QtCore.Qt.TextFlag.TextWordWrap) if self.wordWrap() else 0
+        )
+        painter.setPen(QtGui.QColor(0, 0, 0, 200))
+        painter.drawText(rect.translated(0, 1), flags, text)
+        painter.setPen(self.palette().color(QtGui.QPalette.ColorRole.WindowText))
+        painter.drawText(rect, flags, text)
+        painter.end()
+
+
+class RoundedMediaWidget(QtWidgets.QWidget):
+    """Lightweight media canvas that paints QImage/QPixmap frames directly with a cached rounded clip."""
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None, radius: int = 12) -> None:
+        super().__init__(parent)
+        self._radius = radius
+        self._image: QtGui.QImage | None = None
+        self._pixmap: QtGui.QPixmap | None = None
+        self._fallback_text: str = ""
+        self._clip_path = QtGui.QPainterPath()
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
+    def set_image(self, image: QtGui.QImage) -> None:
+        self._image = image
+        self._pixmap = None
+        self._fallback_text = ""
+        self.update()
+
+    def set_pixmap(self, pixmap: QtGui.QPixmap) -> None:
+        self._pixmap = pixmap
+        self._image = None
+        self._fallback_text = ""
+        self.update()
+
+    def set_fallback_text(self, text: str) -> None:
+        self._image = None
+        self._pixmap = None
+        self._fallback_text = text
+        self.update()
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(QtCore.QRectF(0, 0, self.width(), self.height()), self._radius, self._radius)
+        self._clip_path = path
+        super().resizeEvent(event)
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        if not self._clip_path.isEmpty():
+            painter.setClipPath(self._clip_path)
+
+        if self._image is not None and not self._image.isNull():
+            x = (self.width() - self._image.width()) // 2
+            y = (self.height() - self._image.height()) // 2
+            painter.drawImage(x, y, self._image)
+        elif self._pixmap is not None and not self._pixmap.isNull():
+            x = (self.width() - self._pixmap.width()) // 2
+            y = (self.height() - self._pixmap.height()) // 2
+            painter.drawPixmap(x, y, self._pixmap)
+        elif self._fallback_text:
+            painter.setPen(QtGui.QColor("#ffffff"))
+            painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, self._fallback_text)
+        painter.end()
+
+
 class FrostedGlassCard(QtWidgets.QWidget):
-    """Cadre arrondi effet blur/glass ultra-discret sans contour blanc marqué."""
+    """Translucent rounded frosted-glass container card with pre-rendered background caching."""
 
     def __init__(self, parent: QtWidgets.QWidget | None = None, radius: int = 16) -> None:
         super().__init__(parent)
         self._radius = radius
         self._backdrop = QtGui.QPixmap()
+        self._cached_card = QtGui.QPixmap()
 
-    def set_backdrop_source(self, pixmap: QtGui.QPixmap) -> None:
-        if not pixmap.isNull() and self.width() > 0 and self.height() > 0:
-            self._backdrop = make_frosted_backdrop(pixmap, self.size())
+    def set_backdrop_source(self, source: QtGui.QImage | QtGui.QPixmap) -> None:
+        if not source.isNull() and self.width() > 0 and self.height() > 0:
+            self._backdrop = make_frosted_backdrop(source, self.size())
+            self._rebuild_cache()
             self.update()
 
-    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        painter = QtGui.QPainter(self)
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        self._cached_card = QtGui.QPixmap()
+        super().resizeEvent(event)
+
+    def _rebuild_cache(self) -> None:
+        if self.width() <= 0 or self.height() <= 0:
+            return
+        pm = QtGui.QPixmap(self.size())
+        pm.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pm)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
 
@@ -168,30 +300,36 @@ class FrostedGlassCard(QtWidgets.QWidget):
         path.addRoundedRect(rect, self._radius, self._radius)
         painter.setClipPath(path)
 
-        # 1. Effet verre flouté translucide basé sur les teintes du média
         if not self._backdrop.isNull():
             painter.setOpacity(0.46)
             painter.drawPixmap(self.rect(), self._backdrop)
             painter.setOpacity(1.0)
 
-        # 2. Très léger voile glass (quasi transparent, sans teinte noire)
         grad = QtGui.QLinearGradient(0, 0, 0, self.height())
         grad.setColorAt(0.0, QtGui.QColor(255, 255, 255, 34))
         grad.setColorAt(0.25, QtGui.QColor(255, 255, 255, 14))
         grad.setColorAt(1.0, QtGui.QColor(255, 255, 255, 10))
         painter.fillPath(path, grad)
 
-        # 3. Micro-reflet ultra-discret (quasi invisible sur les bords gauche/haut/bas)
         pen = QtGui.QPen(QtGui.QColor(255, 255, 255, 28), 1.0)
         painter.setClipping(False)
         painter.setPen(pen)
         painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
         painter.drawPath(path)
         painter.end()
+        self._cached_card = pm
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        if self._cached_card.isNull() or self._cached_card.size() != self.size():
+            self._rebuild_cache()
+        if not self._cached_card.isNull():
+            painter = QtGui.QPainter(self)
+            painter.drawPixmap(0, 0, self._cached_card)
+            painter.end()
 
 
 class PcOverlayWindow(QtWidgets.QWidget):
-    """Overlay PC effet glass flouté, ajusté exactement aux proportions du média."""
+    """Frameless always-on-top frosted-glass overlay that shrink-wraps to each media's aspect ratio."""
 
     _control_cmd = QtCore.Signal(str)
 
@@ -227,22 +365,23 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self.setWindowTitle("ScreenPop Overlay")
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
-        self._max_box_w = max(MIN_W, min(MAX_W, width))
-        self._max_box_h = max(MIN_H, min(MAX_H, height))
+        self._target_geo = get_target_screen_geometry(pos_x, pos_y)
+        self._max_box_w, self._max_box_h = clamp_box_to_screen(width, height, self._target_geo)
         self._corner = corner
         self._calib_x = pos_x
         self._calib_y = pos_y
         self._has_caption = bool(caption.strip())
         self._caption_h = 22 if self._has_caption else 0
 
-        self._max_media_w = max(120, self._max_box_w - FRAME_PAD * 2)
+        self._max_media_w = max(100, self._max_box_w - FRAME_PAD * 2)
         self._max_media_h = max(
-            80,
+            70,
             self._max_box_h - FRAME_PAD * 2 - HEADER_H - HEADER_GAP - self._caption_h,
         )
         self._fitted_media_w = self._max_media_w
         self._fitted_media_h = self._max_media_h
         self._video_fitted = False
+        self._last_frame_ts = 0.0
 
         self._file_path = file_path
         self._delete_file = delete_file
@@ -275,7 +414,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
         left_spacer.setStyleSheet("background: transparent;")
 
         author_text = author.strip() or "Discord"
-        self._author_label = QtWidgets.QLabel(author_text, self._card)
+        self._author_label = ShadowLabel(author_text, self._card)
         self._author_label.setStyleSheet(
             "color: #ffffff; font-size: 12.5px; font-weight: 700; background: transparent; padding: 0px 4px;"
         )
@@ -283,7 +422,6 @@ class PcOverlayWindow(QtWidgets.QWidget):
             QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignVCenter
         )
         self._author_label.setFixedHeight(HEADER_H)
-        add_soft_text_shadow(self._author_label)
 
         close_btn = QtWidgets.QPushButton("✕", self._card)
         close_btn.setFixedSize(22, 22)
@@ -316,21 +454,18 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
         self._caption_label: QtWidgets.QLabel | None = None
         if self._has_caption:
-            cap = QtWidgets.QLabel(caption.strip(), self._card)
+            cap = ShadowLabel(caption.strip(), self._card)
             cap.setStyleSheet(
                 "color: rgba(255, 255, 255, 235); font-size: 11px; font-weight: 500; background: transparent; padding: 0px 4px;"
             )
             cap.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
             cap.setWordWrap(True)
             cap.setMaximumHeight(self._caption_h)
-            add_soft_text_shadow(cap)
             layout.addWidget(cap)
             self._caption_label = cap
 
-        self._media_label = QtWidgets.QLabel(self._card)
-        self._media_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self._media_label.setStyleSheet("background: transparent;")
-        layout.addWidget(self._media_label, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._media_widget = RoundedMediaWidget(self._card, radius=12)
+        layout.addWidget(self._media_widget, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
 
         if media_type == "video":
             self._fit_window_to_media(self._max_media_w, int(self._max_media_w * 9 / 16))
@@ -354,7 +489,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
             self._hide_timer.start(max(1, duration) * 1000)
 
     def _fit_window_to_media(self, raw_w: int, raw_h: int) -> tuple[int, int]:
-        """Adapte exactement la fenêtre glass à la taille du média (dans la limite calibrée)."""
+        """Resize the frosted-glass window tightly around the media within calibrated screen bounds."""
         if raw_w <= 0 or raw_h <= 0:
             scaled_w, scaled_h = self._max_media_w, self._max_media_h
         else:
@@ -367,9 +502,9 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
         self._fitted_media_w = scaled_w
         self._fitted_media_h = scaled_h
-        self._media_label.setFixedSize(scaled_w, scaled_h)
+        self._media_widget.setFixedSize(scaled_w, scaled_h)
 
-        # Largeur minimale discrète uniquement pour ne pas couper un pseudo + bouton fermer
+        # Keep enough horizontal room for the centered username and close button
         min_text_w = min(self._max_box_w, self._author_label.sizeHint().width() + FRAME_PAD * 2 + 60)
         card_w = max(scaled_w + FRAME_PAD * 2, min_text_w)
         card_h = scaled_h + FRAME_PAD * 2 + HEADER_H + HEADER_GAP + self._caption_h
@@ -378,9 +513,10 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self.setFixedSize(card_w, card_h)
 
         if self._calib_x is not None and self._calib_y is not None:
-            # Centre la fenêtre ajustée à l'intérieur du cadre calibré
+            # Center the shrink-wrapped window inside the calibrated area and clamp to screen bounds
             x = self._calib_x + (self._max_box_w - card_w) // 2
             y = self._calib_y + (self._max_box_h - card_h) // 2
+            x, y = clamp_point_to_screen(x, y, card_w, card_h, self._target_geo)
             self.move(x, y)
         else:
             x, y = compute_corner_position(self._corner, card_w, card_h)
@@ -389,42 +525,39 @@ class PcOverlayWindow(QtWidgets.QWidget):
         return scaled_w, scaled_h
 
     def _setup_image(self, file_path: Path) -> None:
-        pixmap = QtGui.QPixmap(str(file_path))
-        if not pixmap.isNull():
-            w, h = self._fit_window_to_media(pixmap.width(), pixmap.height())
-            scaled = pixmap.scaled(
+        reader = QtGui.QImageReader(str(file_path))
+        reader.setAutoTransform(True)
+        img = reader.read()
+        if not img.isNull():
+            w, h = self._fit_window_to_media(img.width(), img.height())
+            scaled = img.scaled(
                 w,
                 h,
                 QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                 QtCore.Qt.TransformationMode.SmoothTransformation,
             )
             self._card.set_backdrop_source(scaled)
-            self._media_label.setPixmap(rounded_pixmap(scaled, radius=12))
+            self._media_widget.set_pixmap(QtGui.QPixmap.fromImage(scaled))
         else:
             self._fit_window_to_media(260, 140)
-            self._media_label.setText("Impossible de charger l'image")
+            self._media_widget.set_fallback_text("Impossible de charger l'image")
 
     def _setup_gif(self, file_path: Path) -> None:
         movie = QtGui.QMovie(str(file_path))
+        movie.setCacheMode(QtGui.QMovie.CacheMode.CacheNone)
         movie.jumpToFrame(0)
-        first = movie.currentPixmap()
+        first = movie.currentImage()
         if not first.isNull():
-            self._fit_window_to_media(first.width(), first.height())
+            w, h = self._fit_window_to_media(first.width(), first.height())
+            movie.setScaledSize(QtCore.QSize(w, h))
             self._card.set_backdrop_source(first)
         else:
             self._fit_window_to_media(self._max_media_w, self._max_media_h)
 
         def on_frame(_: int) -> None:
-            pm = movie.currentPixmap()
-            if pm.isNull():
-                return
-            scaled = pm.scaled(
-                self._fitted_media_w,
-                self._fitted_media_h,
-                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                QtCore.Qt.TransformationMode.SmoothTransformation,
-            )
-            self._media_label.setPixmap(rounded_pixmap(scaled, radius=12))
+            img = movie.currentImage()
+            if not img.isNull():
+                self._media_widget.set_image(img)
 
         movie.frameChanged.connect(on_frame)
         self._movie = movie
@@ -519,21 +652,34 @@ class PcOverlayWindow(QtWidgets.QWidget):
     def _on_video_frame(self, frame: QtMultimedia.QVideoFrame) -> None:
         if not frame.isValid():
             return
-        img = frame.toImage()
-        if img.isNull():
+        now = time.monotonic()
+        if self._video_fitted and (now - self._last_frame_ts) < VIDEO_FRAME_INTERVAL:
             return
-        pm_raw = QtGui.QPixmap.fromImage(img)
-        if not self._video_fitted:
-            self._video_fitted = True
-            self._fit_window_to_media(pm_raw.width(), pm_raw.height())
-            self._card.set_backdrop_source(pm_raw)
-        scaled = pm_raw.scaled(
-            self._fitted_media_w,
-            self._fitted_media_h,
-            QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-            QtCore.Qt.TransformationMode.SmoothTransformation,
-        )
-        self._media_label.setPixmap(rounded_pixmap(scaled, radius=12))
+        self._last_frame_ts = now
+        try:
+            img = frame.toImage()
+            if img.isNull():
+                return
+            if not self._video_fitted:
+                self._video_fitted = True
+                self._fit_window_to_media(img.width(), img.height())
+                scaled = img.scaled(
+                    self._fitted_media_w,
+                    self._fitted_media_h,
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.FastTransformation,
+                )
+                self._card.set_backdrop_source(scaled)
+            else:
+                scaled = img.scaled(
+                    self._fitted_media_w,
+                    self._fitted_media_h,
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.FastTransformation,
+                )
+            self._media_widget.set_image(scaled)
+        except Exception:
+            pass
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         self.dismiss()
@@ -558,7 +704,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
 
 class CalibrationWindow(QtWidgets.QWidget):
-    """Fenêtre interactive effet glass pour calibrer la zone max et la position de l'overlay PC."""
+    """Interactive frosted-glass frame used to calibrate the overlay max size and screen position."""
 
     RESIZE_MARGIN = 16
 
@@ -715,12 +861,17 @@ class CalibrationWindow(QtWidgets.QWidget):
         )
         layout.addLayout(btn_row)
 
-        init_w = max(MIN_W, min(MAX_W, width))
-        init_h = max(MIN_H, min(MAX_H, height))
+        target_geo = get_target_screen_geometry(pos_x, pos_y)
+        init_w, init_h = clamp_box_to_screen(width, height, target_geo, ratio=0.92)
+        self.setMaximumSize(
+            max(MIN_W, min(MAX_W, target_geo.width() - 16)),
+            max(MIN_H, min(MAX_H, target_geo.height() - 16)),
+        )
         self.resize(init_w, init_h)
 
         if pos_x is not None and pos_y is not None:
-            self.move(pos_x, pos_y)
+            cx, cy = clamp_point_to_screen(pos_x, pos_y, init_w, init_h, target_geo)
+            self.move(cx, cy)
         else:
             x, y = compute_corner_position(corner, init_w, init_h)
             self.move(x, y)
@@ -904,6 +1055,10 @@ def main() -> None:
 
     prefer_xwayland()
     app = QtWidgets.QApplication([])
+    app.setApplicationName("ScreenPop")
+    app.setDesktopFileName("ScreenPop")
+    if LOGO_PATH.exists():
+        app.setWindowIcon(QtGui.QIcon(str(LOGO_PATH)))
 
     if args.calibrate:
         win = CalibrationWindow(

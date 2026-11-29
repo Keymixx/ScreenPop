@@ -47,27 +47,33 @@ if [ "$(uname -s)" = "Linux" ]; then
     echo "[4/4] Création du raccourci ScreenPop..."
     APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     mkdir -p "$APP_DIR"
+    ICON_PATH="$SCRIPT_DIR/assets/logo.png"
+    [ -f "$ICON_PATH" ] || ICON_PATH="video-display"
     DESKTOP_CONTENT="[Desktop Entry]
 Version=1.0
 Type=Application
 Name=ScreenPop
-Comment=Affiche les photos, GIFs et vidéos Discord en overlay sur PC et Android TV
+Comment=Real-time frosted-glass Discord media overlay for PC and Android TV
 Exec=\"$SCRIPT_DIR/start.sh\"
 Path=$SCRIPT_DIR
-Icon=video-display
+Icon=$ICON_PATH
+StartupWMClass=ScreenPop
 Terminal=false
 Categories=Utility;Network;
 "
+    rm -f "$APP_DIR/Discord-Shield-Bot.desktop" 2>/dev/null || true
     printf "%s" "$DESKTOP_CONTENT" > "$APP_DIR/ScreenPop.desktop"
     chmod +x "$APP_DIR/ScreenPop.desktop"
 
     for DESK in "$HOME/Desktop" "$HOME/Bureau"; do
         if [ -d "$DESK" ]; then
+            rm -f "$DESK/Discord-Shield-Bot.desktop" 2>/dev/null || true
             printf "%s" "$DESKTOP_CONTENT" > "$DESK/ScreenPop.desktop"
             chmod +x "$DESK/ScreenPop.desktop"
             break
         fi
     done
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" 2>/dev/null || true
 else
     echo "[4/4] Installation terminée."
 fi

@@ -50,7 +50,9 @@ if not exist ".env" (
 )
 
 echo [4/4] Creation du raccourci ScreenPop sur le Bureau...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $s = $ws.CreateShortcut((Join-Path $desk 'ScreenPop.lnk')); $s.TargetPath = '%~dp0ScreenPop.bat'; $s.WorkingDirectory = '%~dp0'; $s.IconLocation = 'shell32.dll,15'; $s.Save()" >nul 2>&1
+set "ICON_LOC=%~dp0assets\logo.ico"
+if not exist "%ICON_LOC%" set "ICON_LOC=shell32.dll,15"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $s = $ws.CreateShortcut((Join-Path $desk 'ScreenPop.lnk')); $s.TargetPath = '%~dp0ScreenPop.bat'; $s.WorkingDirectory = '%~dp0'; $s.IconLocation = '%ICON_LOC%'; $s.Save()" >nul 2>&1
 
 echo.
 echo === Installation terminee ! ===

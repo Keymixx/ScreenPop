@@ -15,7 +15,7 @@
 
 ## Ce que fait ScreenPop
 
-- **Photos, GIFs animés & vidéos** : pièces jointes Discord, GIFs Tenor/Giphy et GIFs favoris.
+- **Photos, GIFs animés, vidéos & Reels** : pièces jointes Discord, GIFs Tenor/Giphy, GIFs favoris, **Instagram Reels**, **TikTok** et **YouTube Shorts** directement par lien !
 - **Overlay *glass* discret** : contour flouté translucide sans boîte noire, ajusté automatiquement aux proportions de chaque image ou vidéo, avec le pseudo de l'expéditeur centré en haut.
 - **Durée intelligente** : les photos et GIFs restent 5 s *(réglable)* ; les vidéos jouent leur **durée réelle** et se ferment toutes seules à la fin.
 - **Contrôle instantané** : ferme une vidéo à tout moment *(bouton `✕`, clic dessus, touche `Échap` ou bouton `⏹ Fermer l'overlay`)* et ajuste le volume en direct *(curseur ou molette de la souris sur la vidéo)*.

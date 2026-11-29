@@ -27,7 +27,7 @@ fi
 echo "[2/4] Installation des dépendances Python..."
 .venv/bin/python -m pip install --upgrade pip >/dev/null
 if python3 -c "import PySide6" >/dev/null 2>&1; then
-    .venv/bin/pip install "discord.py>=2.4.0" "aiohttp>=3.9.0" "python-dotenv>=1.0.1"
+    .venv/bin/pip install "discord.py>=2.4.0" "aiohttp>=3.9.0" "python-dotenv>=1.0.1" "yt-dlp>=2024.12.0"
 else
     .venv/bin/pip install -r requirements.txt
 fi

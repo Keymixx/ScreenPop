@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hmac
+import html
 import json
 import logging
 import math
@@ -36,12 +37,25 @@ SHIELD_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3)
 SHIELD_RETRY_DELAY = 60.0  # Pause des envois TV après une TV injoignable (secondes)
 DISPLAY_GAP_SECONDS = 0.4  # Petit temps mort entre deux médias affichés
 
-MediaType = Literal["image", "gif", "gifv", "video"]
+MediaType = Literal["image", "gif", "gifv", "video", "reel"]
 
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+INSTAGRAM_URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/"
+    r"(?:reel|reels|p|tv|share/reel|share/p)/[^\s<>\"')]+",
+    re.IGNORECASE,
+)
+REEL_SHORT_URL_RE = re.compile(
+    r"https?://(?:"
+    r"(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/(?:reel|reels|p|tv|share/reel|share/p)/"
+    r"|(?:(?:www|m|vm|vt)\.)?tiktok\.com/"
+    r"|(?:www\.|m\.)?youtube\.com/shorts/"
+    r")[^\s<>\"')]+",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -299,7 +313,7 @@ def _guess_extension(url: str, media_type: MediaType, content_type: str | None =
             return mapping[ct]
     if media_type == "gif":
         return ".gif"
-    if media_type in ("video", "gifv"):
+    if media_type in ("video", "gifv", "reel"):
         return ".mp4"
     return ".jpg"
 
@@ -331,6 +345,26 @@ def is_playable_video_url(url: str) -> bool:
     return _url_has_extension(url, VIDEO_EXTENSIONS)
 
 
+def extract_reel_urls(text: str) -> list[str]:
+    if not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in REEL_SHORT_URL_RE.finditer(text):
+        url = match.group(0).rstrip(".,;!?)]}>")
+        if url not in seen:
+            seen.add(url)
+            found.append(url)
+    return found
+
+
+def strip_urls_from_caption(text: str, urls: list[str]) -> str:
+    cleaned = text
+    for u in urls:
+        cleaned = cleaned.replace(u, "")
+    return " ".join(cleaned.split()).strip()
+
+
 def extract_media(message: discord.Message) -> list[tuple[MediaType, str]]:
     items: list[tuple[MediaType, str]] = []
     seen_urls: set[str] = set()
@@ -347,6 +381,15 @@ def extract_media(message: discord.Message) -> list[tuple[MediaType, str]]:
             add("gif", attachment.url)
         elif is_image_attachment(attachment):
             add("image", attachment.url)
+
+    # Liens Instagram Reels, TikTok et YouTube Shorts dans le texte du message
+    reel_urls = extract_reel_urls(message.content or "")
+    for reel_url in reel_urls:
+        add("reel", reel_url)
+
+    # Si le message contient des liens Reel/Short, on n'extrait pas la miniature statique d'embed
+    if reel_urls:
+        return items
 
     for embed in message.embeds:
         if embed.video and (embed.video.proxy_url or embed.video.url):
@@ -438,6 +481,107 @@ async def detect_ffmpeg_h264_encoder() -> str | None:
     return None
 
 
+def normalize_reel_url(url: str) -> str:
+    """Convertit les variantes proxy (kkinstagram, vxinstagram...) en URL instagram.com standard pour yt-dlp."""
+    return re.sub(
+        r"^(https?://(?:www\.|m\.)?)(?:(?:kk|vx|dd|ee|zz)instagram\.com|instagramez\.com)(/)",
+        r"\1instagram.com\2",
+        url,
+        flags=re.IGNORECASE,
+    )
+
+
+def _ytdlp_base_opts() -> dict[str, object]:
+    opts: dict[str, object] = {
+        "format": "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/best",
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 12,
+        "max_filesize": MAX_DOWNLOAD_BYTES,
+    }
+    cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_file and Path(cookies_file).exists():
+        opts["cookiefile"] = cookies_file
+    return opts
+
+
+async def extract_video_url_with_ytdlp(url: str) -> str | None:
+    """Extrait l'URL MP4 directe via yt-dlp (sans bloquer la boucle asyncio)."""
+    try:
+        import yt_dlp
+    except ImportError:
+        return None
+
+    clean_url = normalize_reel_url(url)
+
+    def _run() -> str | None:
+        opts = _ytdlp_base_opts()
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
+            if not info:
+                return None
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+            direct_url = info.get("url")
+            # Si le flux exige des headers/cookies spéciaux (ex. TikTok), on laisse le client télécharger
+            headers = info.get("http_headers") or {}
+            if direct_url and isinstance(direct_url, str) and not headers.get("Cookie"):
+                return direct_url
+        return None
+
+    try:
+        return await asyncio.to_thread(_run)
+    except Exception:
+        return None
+
+
+async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
+    """Télécharge un Reel / TikTok / Short directement en MP4 local via yt-dlp."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise RuntimeError(
+            "yt-dlp n'est pas installé (relance install.bat / ./install.sh ou pip install yt-dlp)."
+        ) from exc
+
+    clean_url = normalize_reel_url(url)
+    token = uuid.uuid4().hex
+    template = str(dest_dir / f"reel-{token}.%(ext)s")
+
+    def _run() -> Path:
+        opts = _ytdlp_base_opts()
+        opts["outtmpl"] = template
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(clean_url, download=True)
+            if not info:
+                raise RuntimeError("Impossible d'extraire la vidéo.")
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+            filename = ydl.prepare_filename(info)
+            path = Path(filename)
+            if path.exists():
+                return path
+        matches = sorted(dest_dir.glob(f"reel-{token}.*"))
+        if matches:
+            return matches[0]
+        raise RuntimeError("Fichier vidéo introuvable après téléchargement yt-dlp.")
+
+    return await asyncio.to_thread(_run)
+
+
+async def resolve_reel_for_broadcast(
+    url: str, session: aiohttp.ClientSession | None = None
+) -> tuple[MediaType, str]:
+    """Tente d'extraire le MP4 via yt-dlp côté serveur ; sinon renvoie ('reel', url) aux clients."""
+    clean_url = normalize_reel_url(url)
+    if INSTAGRAM_URL_RE.match(clean_url):
+        direct = await extract_video_url_with_ytdlp(clean_url)
+        if direct:
+            return "video", direct
+    return "reel", clean_url
+
+
 async def probe_video_duration(file_path: Path) -> int | None:
     """Mesure la durée réelle d'une vidéo en secondes via ffprobe (si disponible)."""
     if not shutil.which("ffprobe") or not file_path.exists():
@@ -521,7 +665,7 @@ class LocalMediaDeliverer:
     async def enqueue(self, job: MediaJob) -> None:
         need_prefetch = (
             (self.config.enable_pc and self._on_pc_display is not None)
-            or (self.config.enable_shield and job.media_type == "video")
+            or (self.config.enable_shield and job.media_type in ("video", "reel"))
         )
         if need_prefetch and job.prefetch is None:
             task = asyncio.create_task(self._prefetch_download(job))
@@ -592,10 +736,18 @@ class LocalMediaDeliverer:
         assert self.http_session is not None
         if not url.lower().startswith(("http://", "https://")):
             raise ValueError("URL média refusée (seuls http/https sont autorisés).")
+
+        if media_type == "reel":
+            # Téléchargement direct depuis l'IP résidentielle via yt-dlp
+            return await download_reel_with_ytdlp(url, self.temp_dir)
+
         headers = {"User-Agent": "Mozilla/5.0"}
         async with self.http_session.get(url, headers=headers) as resp:
             resp.raise_for_status()
-            ext = _guess_extension(url, media_type, resp.headers.get("Content-Type"))
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if media_type in ("video", "gifv") and "text/html" in ctype:
+                raise ValueError("Le lien a renvoyé une page HTML au lieu d'une vidéo.")
+            ext = _guess_extension(url, media_type, ctype)
             path = self.temp_dir / f"dl-{uuid.uuid4().hex}{ext}"
             total = 0
             chunks: list[bytes] = []
@@ -695,6 +847,22 @@ class LocalMediaDeliverer:
         if job.media_type in ("video", "gifv"):
             payload_media_key = "video"
             payload_media_value = job.media_url
+        elif job.media_type == "reel":
+            if downloaded_path and downloaded_path.exists() and self.web_runner:
+                mp4_filename = f"reel-{uuid.uuid4().hex}{downloaded_path.suffix or '.mp4'}"
+                mp4_copy = self.temp_dir / mp4_filename
+                shutil.copy2(downloaded_path, mp4_copy)
+                lan_ip = detect_lan_ip(
+                    self.config.shield_ip, self.config.shield_port, self.config.local_media_host
+                )
+                self.hosted_files[mp4_filename] = mp4_copy
+                hosted_key = mp4_filename
+                hosted_path = mp4_copy
+                payload_media_key = "video"
+                payload_media_value = f"http://{lan_ip}:{self.config.local_media_port}/media/{mp4_filename}"
+                sent_as = "reel->mp4"
+            else:
+                raise RuntimeError("Impossible d'envoyer le Reel vers la TV (serveur local indisponible).")
         elif job.media_type == "gif" and self.ffmpeg_encoder and self.web_runner:
             try:
                 local_url, hosted_key, hosted_path = await self._convert_gif_to_hosted_mp4(
@@ -758,9 +926,9 @@ class LocalMediaDeliverer:
                 if not use_shield and not use_pc:
                     continue
 
-                is_real_video = job.media_type == "video"
+                is_real_video = job.media_type in ("video", "reel")
                 # Photos & GIFs (y compris Tenor gifv) gardent DISPLAY_SECONDS ;
-                # les vraies vidéos jouent leur durée réelle.
+                # les vraies vidéos et Reels jouent leur durée réelle.
                 probed_duration: int | None = None
                 if use_pc or (use_shield and is_real_video):
                     try:
@@ -773,7 +941,7 @@ class LocalMediaDeliverer:
 
                 if is_real_video:
                     pc_duration = 0  # 0 = fin naturelle de la vidéo sur le PC
-                    tv_duration = probed_duration or max(10, self.config.video_display_seconds)
+                    tv_duration = probed_duration or max(15, self.config.video_display_seconds)
                 else:
                     pc_duration = self.config.display_seconds
                     tv_duration = self.config.display_seconds
@@ -796,9 +964,10 @@ class LocalMediaDeliverer:
                 if use_pc and pc_file is not None:
                     try:
                         assert self._on_pc_display is not None
+                        pc_media_type: MediaType = "video" if job.media_type == "reel" else job.media_type
                         self._on_pc_display(
                             PcDisplayPayload(
-                                media_type=job.media_type,
+                                media_type=pc_media_type,
                                 file_path=pc_file,
                                 author=job.author if self.config.show_author else "",
                                 caption=job.caption if self.config.show_author else "",
@@ -835,7 +1004,7 @@ class LocalMediaDeliverer:
                         self._handle_shield_error(exc)
 
                 if pc_ok or shield_ok:
-                    emoji = "🎬" if job.media_type in ("video", "gif", "gifv") else "📺"
+                    emoji = "🎬" if job.media_type in ("video", "gif", "gifv", "reel") else "📺"
                     await self._safe_react(job.message, emoji)
                     if pc_ok:
                         # Attend la fermeture réelle de l'overlay PC (fin de la vidéo ou clic sur ✕)
@@ -1217,16 +1386,29 @@ class ShieldMediaBot(discord.Client):
         if not media_items:
             return
 
-        caption = message.content.strip()
+        caption = strip_urls_from_caption(
+            message.content.strip(), [u for _, u in media_items]
+        )
+        has_reel = any(mt == "reel" for mt, _ in media_items)
+        if has_reel:
+            self._mark_seen(message.id, "__reel_msg__")
+
         for media_type, url in media_items:
             if not self._mark_seen(message.id, url):
                 continue
-            self._emit_log(f"Média reçu ({media_type}) de {message.author.display_name}")
+            final_type: MediaType = media_type
+            final_url = url
+            if media_type == "reel":
+                self._emit_log(f"Résolution du Reel envoyé par {message.author.display_name}...")
+                final_type, final_url = await resolve_reel_for_broadcast(
+                    url, self.deliverer.http_session
+                )
+            self._emit_log(f"Média reçu ({final_type}) de {message.author.display_name}")
             await self._dispatch_job(
                 MediaJob(
                     message=message,
-                    media_type=media_type,
-                    media_url=url,
+                    media_type=final_type,
+                    media_url=final_url,
                     author=message.author.display_name,
                     caption=caption,
                 )
@@ -1249,6 +1431,8 @@ class ShieldMediaBot(discord.Client):
         await self._enqueue_message_media(message)
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        if (after.id, "__reel_msg__") in self._seen_keys_set:
+            return
         if len(after.embeds) > len(before.embeds):
             await self._enqueue_message_media(after)
 
@@ -1379,7 +1563,7 @@ class RelayClient:
                                 elif msg_type == "media":
                                     mtype = data.get("media_type")
                                     murl = str(data.get("url", ""))
-                                    if mtype in ("image", "gif", "gifv", "video") and murl.startswith(
+                                    if mtype in ("image", "gif", "gifv", "video", "reel") and murl.startswith(
                                         ("http://", "https://")
                                     ):
                                         author = str(data.get("author", "Discord"))

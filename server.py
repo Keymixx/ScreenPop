@@ -13,6 +13,8 @@ import asyncio
 import logging
 import os
 
+import aiohttp
+
 from bot import BotConfig, RelayServer, ShieldMediaBot, load_config_from_env
 
 logging.basicConfig(
@@ -31,10 +33,15 @@ class CloudRelayBot(ShieldMediaBot):
         self.relay._on_presence_change = self.schedule_discord_presence
 
     async def setup_hook(self) -> None:
-        # Le serveur relais est déjà démarré avant la connexion Discord
-        return
+        # Session HTTP légère utilisée uniquement pour résoudre les Reels côté serveur
+        self.deliverer.http_session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=15)
+        )
 
     async def close(self) -> None:
+        if self.deliverer.http_session:
+            await self.deliverer.http_session.close()
+            self.deliverer.http_session = None
         await self.relay.stop()
         await super(ShieldMediaBot, self).close()
 
@@ -43,7 +50,7 @@ class CloudRelayBot(ShieldMediaBot):
         if sent > 0:
             self._emit_log(f"Diffusé à {sent} ami(s) connecté(s).")
             if job.message:
-                emoji = "🎬" if job.media_type in ("video", "gif", "gifv") else "📺"
+                emoji = "🎬" if job.media_type in ("video", "gif", "gifv", "reel") else "📺"
                 try:
                     await job.message.add_reaction(emoji)
                 except Exception:

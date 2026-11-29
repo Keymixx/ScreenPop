@@ -25,7 +25,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
 
 import aiohttp
 from aiohttp import web
@@ -34,8 +34,10 @@ from dotenv import load_dotenv
 
 log = logging.getLogger("screenpop")
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-GIF_EXTENSIONS = (".gif",)
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp")
+# Les WebP sont traités comme des GIFs (souvent animés ; un WebP fixe s'affiche simplement figé)
+GIF_EXTENSIONS = (".gif", ".webp")
+GIF_CONTENT_TYPES = ("image/gif", "image/webp")
 VIDEO_EXTENSIONS = (".mp4", ".webm", ".mov", ".m4v", ".mkv", ".ts", ".m3u8", ".mpd")
 VALID_CORNERS = {"top_start", "top_end", "bottom_start", "bottom_end"}
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB client safety limit
@@ -308,6 +310,25 @@ def _url_has_extension(url: str, extensions: tuple[str, ...]) -> bool:
     return path.endswith(extensions)
 
 
+def _animated_proxy_url(url: str) -> str:
+    """Le proxy média Discord aplatit les WebP en image fixe sans `animated=true`."""
+    parsed = urlparse(url)
+    if parsed.netloc.lower() != "media.discordapp.net" or not parsed.path.lower().endswith(".webp"):
+        return url
+    query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "animated"]
+    query.append(("animated", "true"))
+    return urlunparse(parsed._replace(query=urlencode(query)))
+
+
+def _is_webp_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return False
+    return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+
+
 def _guess_extension(url: str, media_type: MediaType, content_type: str | None = None) -> str:
     path = urlparse(url).path
     suffix = Path(path).suffix.lower()
@@ -334,7 +355,7 @@ def _guess_extension(url: str, media_type: MediaType, content_type: str | None =
 
 
 def is_gif_attachment(attachment: discord.Attachment) -> bool:
-    if attachment.content_type and attachment.content_type.lower().startswith("image/gif"):
+    if attachment.content_type and attachment.content_type.lower().startswith(GIF_CONTENT_TYPES):
         return True
     return attachment.filename.lower().endswith(GIF_EXTENSIONS)
 
@@ -423,7 +444,7 @@ def extract_media(message: discord.Message) -> list[tuple[MediaType, str]]:
             # proxy_url est fraîchement signé par Discord (évite les 404 sur les GIFs favoris expirés)
             img_url = embed.image.proxy_url or raw_img
             is_gif = _url_has_extension(raw_img, GIF_EXTENSIONS) or _url_has_extension(img_url, GIF_EXTENSIONS)
-            add("gif" if is_gif else "image", img_url)
+            add("gif" if is_gif else "image", _animated_proxy_url(img_url) if is_gif else img_url)
             continue
 
         if embed.type == "image":
@@ -432,7 +453,7 @@ def extract_media(message: discord.Message) -> list[tuple[MediaType, str]]:
             best_url = (thumb.proxy_url if thumb and thumb.proxy_url else None) or raw_url
             if best_url:
                 is_gif = _url_has_extension(raw_url, GIF_EXTENSIONS) or _url_has_extension(best_url, GIF_EXTENSIONS)
-                add("gif" if is_gif else "image", best_url)
+                add("gif" if is_gif else "image", _animated_proxy_url(best_url) if is_gif else best_url)
 
     return items
 
@@ -1062,43 +1083,58 @@ class LocalMediaDeliverer:
 
         mp4_filename = f"{token}.mp4"
         mp4_path = self.temp_dir / mp4_filename
+        intermediate_path: Path | None = None
 
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-stream_loop",
-            "-1",
-            "-i",
-            str(gif_path),
-            "-t",
-            str(duration + 1),
-            "-movflags",
-            "+faststart",
-            "-pix_fmt",
-            "yuv420p",
-            "-vf",
-            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-            "-c:v",
-            self.ffmpeg_encoder,
-            "-an",
-            str(mp4_path),
-        ]
-        if self.ffmpeg_encoder == "libx264":
-            cmd.insert(-2, "-preset")
-            cmd.insert(-2, "ultrafast")
+        def encode_cmd(src: Path, dst: Path, loop: bool) -> list[str]:
+            cmd = ["ffmpeg", "-y"]
+            if loop:
+                cmd += ["-stream_loop", "-1"]
+            cmd += ["-i", str(src)]
+            if loop:
+                cmd += ["-t", str(duration + 1)]
+            cmd += [
+                "-movflags",
+                "+faststart",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                self.ffmpeg_encoder,
+            ]
+            if self.ffmpeg_encoder == "libx264":
+                cmd += ["-preset", "ultrafast"]
+            cmd += ["-an", str(dst)]
+            return cmd
 
-        try:
+        async def run_ffmpeg(cmd: list[str], dst: Path) -> None:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
                 **_subprocess_no_window_kwargs(),
             )
             _, stderr = await proc.communicate()
-            if proc.returncode != 0 or not mp4_path.exists():
+            if proc.returncode != 0 or not dst.exists():
                 err = stderr.decode("utf-8", errors="ignore").strip()[-300:]
                 raise RuntimeError(f"Échec conversion GIF -> MP4 : {err}")
+
+        try:
+            if _is_webp_file(gif_path):
+                # -stream_loop bloque ffmpeg sur les WebP animés : on encode une
+                # passe en MP4, puis on boucle ce MP4 sans réencoder.
+                intermediate_path = self.temp_dir / f"{token}-once.mp4"
+                await run_ffmpeg(encode_cmd(gif_path, intermediate_path, loop=False), intermediate_path)
+                loop_cmd = [
+                    "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(intermediate_path),
+                    "-t", str(duration + 1), "-movflags", "+faststart", "-c", "copy", "-an", str(mp4_path),
+                ]
+                await run_ffmpeg(loop_cmd, mp4_path)
+            else:
+                await run_ffmpeg(encode_cmd(gif_path, mp4_path, loop=True), mp4_path)
         finally:
+            _safe_unlink(intermediate_path)
             if cleanup_input:
                 _safe_unlink(gif_path)
 
@@ -1211,6 +1247,10 @@ class LocalMediaDeliverer:
                         pc_file = await self._get_downloaded_file(job)
                         if job.media_type == "reel" and pc_file.suffix.lower() in IMAGE_EXTENSIONS:
                             job.media_type = "image"
+                            is_real_video = False
+                        elif job.media_type == "reel" and pc_file.suffix.lower() in GIF_EXTENSIONS:
+                            # Photo TikTok/Instagram servie en WebP : traitée comme un GIF
+                            job.media_type = "gif"
                             is_real_video = False
                         if is_real_video:
                             probed_duration = await probe_video_duration(pc_file)
@@ -1845,6 +1885,10 @@ class RelayClient:
                                 elif msg_type == "media":
                                     mtype = data.get("media_type")
                                     murl = str(data.get("url", ""))
+                                    if mtype in ("image", "gif") and _url_has_extension(murl, GIF_EXTENSIONS):
+                                        # Hôte plus ancien : un WebP arrivait comme simple image
+                                        mtype = "gif"
+                                        murl = _animated_proxy_url(murl)
                                     if mtype in ("image", "gif", "gifv", "video", "reel") and murl.startswith(
                                         ("http://", "https://")
                                     ):

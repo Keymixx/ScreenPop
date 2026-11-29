@@ -493,11 +493,17 @@ def normalize_reel_url(url: str) -> str:
 
 def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
     if allow_merge and shutil.which("ffmpeg"):
-        # Fusionne vidéo + audio (DASH Instagram / YouTube Shorts) pour garantir le son
-        fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+        # Limite à 1080p (rapide, fluide), privilégie l'audio original sur les YouTube Shorts doublés,
+        # et fusionne vidéo + audio (DASH Instagram / YouTube Shorts / TikTok)
+        fmt = (
+            "bv*[height<=1080][ext=mp4]+ba[format_note*=original][ext=m4a]/"
+            "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/"
+            "bv*[height<=1080]+ba/"
+            "b[ext=mp4]/bv*+ba/b"
+        )
     else:
-        # Format déjà muxé (vidéo + audio dans un seul fichier, jamais vidéo-only)
-        fmt = "b[ext=mp4]/b"
+        # Format déjà muxé en priorité ; repli vidéo seule uniquement si la plateforme n'offre que du DASH sans ffmpeg
+        fmt = "b[ext=mp4]/b/bv*[height<=720][ext=mp4]/bv*"
     opts: dict[str, object] = {
         "format": fmt,
         "quiet": True,

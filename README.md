@@ -1,136 +1,222 @@
 <div align="center">
 
+<img src="assets/logo.png" alt="ScreenPop Logo" width="132" />
+
 # ScreenPop
 
-**Affiche instantanément les photos, GIFs et vidéos d'un salon Discord en overlay effet *glass* sur ton PC (et ta TV Android), sans couper ton jeu ni ton film.**
+**Real-time frosted-glass Discord media overlays for your PC — and optionally your Android TV / NVIDIA Shield.**
 
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
-![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-23a55a)
-![Discord](https://img.shields.io/badge/Discord-Bot%20%2B%20Relais-5865F2?logo=discord&logoColor=white)
-![License](https://img.shields.io/badge/Licence-MIT-lightgrey)
+🇬🇧 **English** | 🇫🇷 [Français](README.fr.md)
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20Linux%20%7C%20macOS-23a55a?style=flat-square)](https://github.com/Keymixx/ScreenPop)
+[![Discord](https://img.shields.io/badge/Discord-Relay%20Bot-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.com/developers/applications)
+[![License](https://img.shields.io/badge/License-MIT-949ba4?style=flat-square)](LICENSE)
 
 </div>
 
 ---
 
-## Ce que fait ScreenPop
+## Inspiration
 
-- **Photos, GIFs animés, vidéos & Reels** : pièces jointes Discord, GIFs Tenor/Giphy, GIFs favoris, **Instagram Reels**, **TikTok** et **YouTube Shorts** directement par lien !
-- **Overlay *glass* discret** : contour flouté translucide sans boîte noire, ajusté automatiquement aux proportions de chaque image ou vidéo, avec le pseudo de l'expéditeur centré en haut.
-- **Durée intelligente** : les photos et GIFs restent 5 s *(réglable)* ; les vidéos jouent leur **durée réelle** et se ferment toutes seules à la fin.
-- **Contrôle instantané** : ferme une vidéo à tout moment *(bouton `✕`, clic dessus, touche `Échap` ou bouton `⏹ Fermer l'overlay`)* et ajuste le volume en direct *(curseur ou molette de la souris sur la vidéo)*.
-- **Calibration visuelle** : glisse et redimensionne le cadre où tu veux sur ton écran *(y compris sur un 2e écran)*.
-- **Présence en direct** : vois qui a ScreenPop allumé dans l'appli (`👥 En ligne`), dans le statut du bot Discord, ou en tapant `!qui` dans le salon.
-- **Option TV Android / NVIDIA Shield** : affiche aussi sur ta TV via *TvOverlay*, activable indépendamment du PC.
+ScreenPop is heavily inspired by **Cacabox's LiveChat**, built with the same spirit of sharing live reactions on screen with friends — while expanding it with additional features:
 
----
-
-## Installation (pour rejoindre un serveur ScreenPop)
-
-> **Tu n'as besoin d'aucun compte développeur Discord ni de toucher au moindre fichier de configuration.** Il te faut juste le lien d'invitation fourni par ton ami !
-
-### 1. Installer Python *(si tu ne l'as pas déjà)*
-Télécharge **Python 3.11 ou 3.12** sur [python.org/downloads](https://www.python.org/downloads/).
-- **Important sur Windows** : coche bien la case **`Add python.exe to PATH`** en bas du premier écran d'installation.
-
-### 2. Télécharger et installer ScreenPop
-
-1. En haut de cette page GitHub, clique sur le bouton vert **`<> Code`** -> **`Download ZIP`**.
-2. Extrais le dossier `.zip` où tu veux *(par exemple dans `Documents/ScreenPop`)*.
-3. Lance l'installeur selon ton système :
-
-| Système | Installation (1 seule fois) | Lancer l'application |
-| :--- | :--- | :--- |
-| **Windows** | Double-clique sur **`install.bat`** | Double-clique sur **ScreenPop** sur ton Bureau *(ou `ScreenPop.bat`)* |
-| **Linux / macOS** | Ouvre un terminal dans le dossier et lance :<br>`chmod +x install.sh start.sh && ./install.sh` | Cherche **ScreenPop** dans ton menu d'applications *(ou `./start.sh`)* |
-
-### 3. Se connecter (10 secondes)
-
-1. Ouvre **ScreenPop**.
-2. Dans **Serveur**, colle le lien d'invitation de ton ami *(ex. `screenpop://...#motdepasse` — l'adresse et le mot de passe se remplissent tout seuls !)*.
-3. Entre ton nom dans **Mon pseudo** *(c'est ce qui s'affichera chez tes amis dans `👥 En ligne`)*.
-4. Clique sur **`▶ Se connecter`** — le voyant passe au vert, c'est prêt ! Tu peux réduire la fenêtre.
+- **Android TV / NVIDIA Shield** support via *TvOverlay* (toggleable independently from your PC)
+- **Instagram Reels, TikTok** *(videos & `/photo/` carousels)*, and **YouTube Shorts** directly from Discord links
+- **Live meme captions overlaid directly on videos & images** (`[up]`, `[down]`, `[mid]`, or `Top | Bottom`)
+- **Frosted-glass shrink-wrap UI**, multi-monitor & small-screen visual calibration, live presence, and one-click GitHub updates
 
 ---
 
-## Utilisation au quotidien
+## Features
 
-| Action | Comment faire |
+- **Universal Discord Media Support** — Direct attachments, Tenor/Giphy GIFs, Discord favorite GIFs, direct videos, **Instagram Reels** *(including server-side resolution for restricted Reels)*, **TikTok** *(H.264 + AAC enforced + `/photo/` slideshows)*, and **YouTube Shorts** *(lightweight 720p/1080p + original audio preference)*.
+- **Live Captions Overlaid on Media** — Write text alongside any photo, GIF, or video link in Discord to burn a crisp white-with-black-outline meme caption directly onto the overlay *(top by default, or positioned with `[up]`, `[down]`, `[mid]`, or `Top | Bottom`)*.
+- **Frosted-Glass Desktop Overlay** — Translucent, borderless glass card rendered in an isolated process that automatically shrink-wraps to each media item's aspect ratio without stealing window focus.
+- **Optimized for Low-End PCs & Small Screens** — 30 fps frame throttling, cached frosted-glass backdrop, zero-FBO text rendering, 720p H.264 preference, scrollable responsive GUI, `160×120` px minimum overlay size, and automatic screen-bound clamping.
+- **Smart Duration & Live Controls** — Photos and GIFs stay up for a configurable duration *(default `5s`)*, while videos play their full natural length and dismiss automatically. Adjust volume live via the GUI slider or mouse wheel, or dismiss anytime (`✕`, click, `Esc`, or the GUI button).
+- **Live Presence Tracking** — See who currently has ScreenPop open inside the app (`👥 En ligne`), in the Discord bot's live status, or via `!who` / `!qui` in the Discord channel.
+- **One-Click Built-In Updater** — Checks GitHub for new commits and updates both `git clone` and ZIP installs in one click while preserving `.env` and `.venv/`.
+- **Linux Wayland & Hyprland Ready** — Automatically routes overlays through XWayland (`xcb`) for accurate calibrated coordinates and pins overlays across active workspaces on Hyprland via `hyprctl`.
+- **Optional Android TV / NVIDIA Shield Output** — Broadcast simultaneously to your TV via [TvOverlay](https://play.google.com/store/apps/details?id=com.tabdeveloper.tvoverlay).
+
+---
+
+## Live Video & Photo Captions
+
+Write any message alongside a Discord attachment or link to overlay bold meme-style text directly on the media:
+
+| Discord Message | Result on Overlay |
 | :--- | :--- |
-| **Placer / redimensionner l'overlay** | Clique sur **`📐 Calibrer taille & position`**, déplace et redimensionne le cadre, puis clique sur **`✓ OK`** *(ou `Entrée`)*. |
-| **Régler le volume des vidéos** | Utilise le curseur **`🔊 Son`** dans ScreenPop **ou** fais défiler la **molette de la souris** directement sur la vidéo en cours. |
-| **Fermer une vidéo trop longue** | Clique sur **`✕`** en haut à droite de la vidéo, clique sur la vidéo, appuie sur **`Échap`** ou clique sur **`⏹ Fermer l'overlay`**. |
-| **Tester sans attendre Discord** | Clique sur **`🧪 Tester Photo`** ou **`🎬 Tester Vidéo`**. |
-| **Voir qui a ScreenPop allumé** | Regarde la barre **`👥 En ligne`** dans ScreenPop, le statut du bot Discord, ou tape **`!qui`** dans le salon. |
-| **Mettre à jour ScreenPop** | Clique sur **`🔄`** en haut (ou sur la bannière **`⬇ Mettre à jour & redémarrer`**) — tes réglages `.env` sont conservés ! |
+| `Me on Monday morning https://www.tiktok.com/...` | Displayed at the **top** *(default)* |
+| `[down] Wait for the end https://www.instagram.com/reel/...` | Displayed at the **bottom** *(also accepts `[bas]`, `[bot]`, `[d]`)* |
+| `[mid] LMAO https://...` | Displayed in the **center** *(also accepts `[center]`, `[centre]`, `[c]`)* |
+| `When the code compiles \| First try https://...` | **Top + bottom** two-line meme *(also works with `[up] ... [down] ...`)* |
 
 ---
 
-## Optionnel : Afficher aussi sur une TV Android / NVIDIA Shield
+## Architecture
 
-1. Installe l'application gratuite **TvOverlay** depuis le Google Play Store sur ta NVIDIA Shield / Android TV.
-2. Ouvre **TvOverlay**, autorise **Afficher par-dessus d'autres applications** et vérifie que l'**API REST** est activée *(port `5001`)*.
-3. Note l'IP locale de ta TV (*Paramètres -> Réseau et Internet -> ton réseau -> Adresse IP*).
-4. Dans ScreenPop, active l'interrupteur **📺 Android TV / Shield** et entre l'IP de ta TV.
+```text
+Discord Channel (Photos, GIFs, Videos, Reels, TikTok, Shorts + Captions)
+                                   │
+                                   ▼
+                 ScreenPop Cloud Relay (server.py)
+               (Render / Docker / VPS — 24/7 WebSocket)
+                                   │
+         ┌─────────────────────────┼─────────────────────────┐
+         ▼                         ▼                         ▼
+   Friend A (PC)             Friend B (PC)          Friend C (PC + Android TV)
+   pc_overlay.py             pc_overlay.py          pc_overlay.py + TvOverlay
+```
 
-*(Note : TvOverlay coupe volontairement le son des overlays vidéo sur TV pour ne pas interrompre le film ou le jeu en cours. Pour que les fichiers `.gif` locaux s'animent en boucle sur TV, installe `ffmpeg` sur ton PC.)*
+Friends connect with a single `screenpop://host/ws#password` invite link — **no Discord developer account, bot token, or manual config files required**.
 
 ---
 
-## Héberger ton propre serveur 24h/24 *(gratuit sur Render)*
+## Quick Start (Client Setup)
 
-> Cette partie concerne uniquement la personne qui souhaite créer et héberger **son propre bot Discord** pour son groupe d'amis.
+### 1. Prerequisites
+- **Python 3.10+** — Download from [python.org/downloads](https://www.python.org/downloads/) *(recommended: Python 3.11 or 3.12)*.
+  - **Windows:** Check **`Add python.exe to PATH`** during installation.
+- **FFmpeg** *(recommended)* — Enables merging DASH audio+video streams on YouTube Shorts / Instagram Reels and looping local `.gif` uploads on Android TV.
+
+### 2. Install ScreenPop
+
+Download via **`Code -> Download ZIP`** *(or `git clone https://github.com/Keymixx/ScreenPop.git`)*, extract the folder, and run the one-time installer:
+
+| OS | One-Time Install | Launch ScreenPop |
+| :--- | :--- | :--- |
+| **Windows** | Double-click **`install.bat`** | Double-click the **ScreenPop** desktop shortcut *(or `ScreenPop.bat`)* |
+| **Linux / macOS** | `chmod +x install.sh start.sh && ./install.sh` | Open **ScreenPop** from your app launcher *(or run `./start.sh`)* |
+
+### 3. Connect in 10 Seconds
+
+1. Open **ScreenPop**.
+2. Paste your host's invite link into **Serveur** *(e.g. `screenpop://your-app.onrender.com/ws#password` — URL and password auto-fill)*.
+3. Enter your display name in **Mon pseudo**.
+4. Click **`▶ Se connecter`**. Once the status dot turns green, minimize the window and enjoy.
+
+---
+
+## Controls & Everyday Usage
+
+| Action | How To |
+| :--- | :--- |
+| **Calibrate size & position** | Click **`📐 Calibrer taille & position`**, drag/resize the glass frame *(arrow keys + `Shift` to nudge)*, then press **`✓ OK`** or `Enter`. |
+| **Adjust video volume live** | Use the **`🔊 Son`** slider in ScreenPop or scroll the **mouse wheel** directly over a playing video. |
+| **Dismiss an active overlay** | Click **`✕`** on the overlay, click anywhere on the card, press **`Esc`**, or click **`⏹ Fermer`** in the app. |
+| **Test without Discord** | Click **`🧪 Photo`** or **`🎬 Vidéo`**. |
+| **Check who is online** | View **`👥 En ligne`** in the app, check the Discord bot status, or type **`!who`** / **`!qui`** in the channel. |
+| **Update ScreenPop** | Click **`🔄`** in the header *(or click **`⬇ Mettre à jour`** when the update banner appears)*. |
+
+---
+
+## Optional: Android TV / NVIDIA Shield Setup
+
+1. Install **TvOverlay** from the Google Play Store on your Android TV / NVIDIA Shield.
+2. Open **TvOverlay**, grant **Display over other apps**, and ensure the **REST API** is enabled *(default port `5001`)*.
+3. Find your TV's local IP address (*Settings -> Network & Internet -> IP address*).
+4. In ScreenPop, enable **📺 Android TV / Shield** and enter the IP address.
+
+> **Note:** TvOverlay intentionally mutes video overlays on TV so ongoing movies or games are not interrupted.
+
+---
+
+## Self-Hosting the 24/7 Cloud Relay Server
+
+> Only the group host needs to set up the Discord bot and cloud relay.
 
 <details>
-<summary><strong>1. Créer et inviter le bot Discord</strong></summary>
+<summary><strong>Step 1 — Create & Invite the Discord Bot</strong></summary>
 
-1. Va sur le [Discord Developer Portal](https://discord.com/developers/applications) -> **New Application** (ex. `ScreenPop`).
-2. Dans l'onglet **Bot** :
-   - Clique sur **Reset Token** et copie le token *(ne le partage jamais !)*.
-   - Active **Message Content Intent** dans *Privileged Gateway Intents*, puis sauvegarde.
-3. Dans l'onglet **OAuth2 -> OAuth2 URL Generator** :
-   - Coche **`bot`** dans *Scopes / Champs d'application*.
-   - Coche **Voir les salons**, **Voir les anciens messages**, **Ajouter des réactions** *(et **Envoyer des messages** pour la commande `!qui`)*.
-   - Ouvre l'**URL générée** pour inviter le bot sur ton serveur.
-4. Dans Discord (*Paramètres -> Avancés -> Mode développeur*), fais clic droit sur le salon à écouter -> **Copier l'identifiant du salon**.
+1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and create a **New Application** (e.g. `ScreenPop`).
+2. Under **Bot**:
+   - Click **Reset Token** and store it safely *(never commit or share it)*.
+   - Enable **Message Content Intent** under *Privileged Gateway Intents* and save.
+3. Under **OAuth2 -> URL Generator**:
+   - Scope: `bot`
+   - Permissions: **View Channels**, **Read Message History**, **Add Reactions**, and **Send Messages** *(for `!who`)*.
+   - Open the generated URL to invite the bot to your Discord server.
+4. In Discord (*Settings -> Advanced -> Developer Mode*), right-click the target text channel and click **Copy Channel ID**.
 
 </details>
 
 <details>
-<summary><strong>2. Déployer gratuitement sur Render (sans carte bancaire)</strong></summary>
+<summary><strong>Step 2 — Deploy for Free on Render (or Docker / VPS)</strong></summary>
 
-1. Crée un compte gratuit sur [render.com](https://render.com) et connecte ton dépôt GitHub `ScreenPop`.
-2. Clique sur **New + -> Web Service** -> sélectionne le dépôt **`ScreenPop`**.
-3. Configure :
-   - **Build Command** : `pip install -r requirements-server.txt`
-   - **Start Command** : `python server.py`
-   - **Instance Type** : **`Free`**
-4. Ajoute ces **3 Environment Variables** :
-   - `DISCORD_TOKEN` : le token secret de ton bot Discord
-   - `DISCORD_CHANNEL_ID` : l'ID du salon Discord
-   - `RELAY_PASSWORD` : un mot de passe secret de ton choix
-5. Clique sur **Deploy Web Service**. Une fois en ligne (`Live`), ton lien d'invitation permanent à donner à tes amis est :
+1. Create a free account on [render.com](https://render.com) and connect your `ScreenPop` GitHub repository.
+2. Click **New + -> Web Service** and select **`ScreenPop`**.
+3. Configure the service:
+   - **Build Command:** `pip install -r requirements-server.txt`
+   - **Start Command:** `python server.py`
+   - **Instance Type:** `Free`
+4. Add the required **Environment Variables**:
+   - `DISCORD_TOKEN` — Your Discord bot token
+   - `DISCORD_CHANNEL_ID` — Target Discord channel ID
+   - `RELAY_PASSWORD` — Shared password for your group
+5. Deploy. Once `Live`, share your permanent invite link with friends:
    ```text
-   screenpop://TON-APP.onrender.com/ws#TON_MOT_DE_PASSE
+   screenpop://YOUR-SERVICE.onrender.com/ws#YOUR_PASSWORD
    ```
-6. **Éviter la mise en veille gratuite (15 min)** : crée un ping gratuit toutes les **10 minutes** sur [cron-job.org](https://cron-job.org/) vers `https://TON-APP.onrender.com/`.
+6. **Prevent free-tier spin-down:** Set up a free HTTP ping every 10 minutes on [cron-job.org](https://cron-job.org/) targeting `https://YOUR-SERVICE.onrender.com/`.
 
-*(Un [Dockerfile](Dockerfile) et un [render.yaml](render.yaml) sont également inclus pour Koyeb, Railway, Fly.io ou un VPS.)*
+A [`Dockerfile`](Dockerfile) and [`render.yaml`](render.yaml) are also included for Docker, Koyeb, Railway, Fly.io, or VPS deployments.
+
+</details>
+
+<details>
+<summary><strong>Optional — Turnkey Support for Age-Restricted Instagram Reels</strong></summary>
+
+Public Instagram Reels, TikToks, and YouTube Shorts work out of the box with zero login. However, Instagram blocks anonymous requests for **age- or audience-restricted Reels** (`This content isn't available to everyone`).
+
+To resolve those **server-side** so friends never need to log in to Instagram:
+1. Open a private browsing window, sign in to a secondary Instagram account, export Netscape `cookies.txt`, and close the private window *(without logging out)*.
+2. Encode it to base64:
+   ```bash
+   base64 -w 0 cookies.txt && echo
+   ```
+3. Set `YTDLP_COOKIES_B64` in your Render / server environment variables *(or `YTDLP_COOKIES_FILE=/path/to/cookies.txt` on a VPS)*.
+
+The relay server resolves the pre-signed CDN MP4 URL once and broadcasts it to all connected clients automatically.
 
 </details>
 
 ---
 
-## Dépannage rapide
+## Environment Variables Reference
 
-- **Le lien d'invitation ne se connecte pas** : vérifie que le serveur Render est bien `Live` en ouvrant `https://TON-APP.onrender.com/` dans ton navigateur *(il doit afficher `ScreenPop Relay OK (X en ligne)`)*.
-- **Mot de passe incorrect** : vérifie le mot de passe après le `#` ou clique sur **`👁`** pour vérifier ce qui est saisi.
-- **Les photos Discord n'apparaissent pas** : vérifie que **Message Content Intent** est activé côté bot Discord et que le bot a accès au salon.
-- **Sous Linux GNOME, le raccourci Bureau ne se lance pas** : fais clic droit sur l'icône -> **Autoriser le lancement**, ou lance **ScreenPop** via la touche **Super (Windows)**.
-- **Sous Linux Hyprland** : l'overlay s'épingle automatiquement sur ton workspace actif via `hyprctl`.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `DISCORD_TOKEN` | — | Discord bot token *(host / cloud relay only)* |
+| `DISCORD_CHANNEL_ID` | — | Discord channel ID to watch *(host / cloud relay only)* |
+| `RELAY_PASSWORD` | *auto* | Shared WebSocket authentication password |
+| `PORT` / `RELAY_PORT` | `8766` | HTTP healthcheck & WebSocket relay port |
+| `YTDLP_COOKIES_B64` | — | Optional base64 Netscape `cookies.txt` for restricted Instagram Reels |
+| `YTDLP_COOKIES_FILE` | — | Optional path to a Netscape `cookies.txt` file |
+| `YTDLP_COOKIES_FROM_BROWSER` | — | Optional local browser name (`firefox`, `chrome`, `brave`) for local cookie extraction |
+| `CLIENT_SERVER_URL` | — | Relay WebSocket URL *(managed via GUI)* |
+| `CLIENT_PASSWORD` | — | Relay password *(managed via GUI)* |
+| `CLIENT_NAME` | *hostname* | Display name shown in live presence |
+| `ENABLE_PC` | `true` | Enable local PC overlay |
+| `ENABLE_SHIELD` | `false` | Enable Android TV / NVIDIA Shield TvOverlay output |
+| `PC_VIDEO_SOUND` | `true` | Enable audio playback on PC video overlays |
+| `PC_VIDEO_VOLUME` | `80` | PC overlay volume (`0`–`100`) |
+| `PC_OVERLAY_WIDTH` / `HEIGHT` | `380` / `300` | Maximum overlay box dimensions in pixels (`160`–`1400` / `120`–`1000`) |
+| `DISPLAY_SECONDS` | `5` | Display duration for photos and GIFs |
 
 ---
 
-## Licence
+## Troubleshooting
 
-Distribué sous licence [MIT](LICENSE).
+- **Cannot connect to relay:** Open `https://YOUR-SERVICE.onrender.com/` in a browser; it should return `ScreenPop Relay OK (X en ligne)`.
+- **Invalid password:** Verify the password after `#` in your invite link or click **`👁`** in the app to inspect it.
+- **Discord messages not triggering overlays:** Confirm **Message Content Intent** is enabled in the Discord Developer Portal and the bot has read access to the channel.
+- **Linux GNOME desktop shortcut won't launch:** Right-click the icon -> **Allow Launching**, or open **ScreenPop** via the Super key app launcher.
+- **TikTok / YouTube Shorts playback issues:** Click **`🔄`** in ScreenPop to ensure you have the latest version and install `ffmpeg` so DASH audio/video streams merge properly.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

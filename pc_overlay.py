@@ -13,6 +13,7 @@ if hasattr(sys, "set_lazy_imports_filter"):
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -211,8 +212,55 @@ class ShadowLabel(QtWidgets.QLabel):
         painter.end()
 
 
+CAPTION_TAG_RE = re.compile(
+    r"\[(up|top|haut|u|h|down|bottom|bot|bas|d|b|mid|center|centre|milieu|c)\]",
+    re.IGNORECASE,
+)
+
+
+def parse_caption_layout(raw: str) -> tuple[str, str, str]:
+    """Parse optional caption placement tags and return `(top_text, center_text, bottom_text)`.
+
+    Defaults to top placement. Supports tags such as `[up]` / `[haut]`, `[down]` / `[bas]`,
+    `[mid]` / `[centre]`, combining tags (`[up] Top [down] Bottom`), or shorthand `Top | Bottom`.
+    """
+    text = raw.strip()
+    if not text:
+        return "", "", ""
+
+    matches = list(CAPTION_TAG_RE.finditer(text))
+    if matches:
+        buckets: dict[str, list[str]] = {"top": [], "center": [], "bottom": []}
+        prefix = text[: matches[0].start()].strip()
+        if prefix:
+            buckets["top"].append(prefix)
+        for i, m in enumerate(matches):
+            tag = m.group(1).lower()
+            if tag in ("down", "bottom", "bot", "bas", "d", "b"):
+                slot = "bottom"
+            elif tag in ("mid", "center", "centre", "milieu", "c"):
+                slot = "center"
+            else:
+                slot = "top"
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+            seg = text[m.end() : end].strip()
+            if seg:
+                buckets[slot].append(seg)
+        return (
+            " ".join(buckets["top"]).strip(),
+            " ".join(buckets["center"]).strip(),
+            " ".join(buckets["bottom"]).strip(),
+        )
+
+    if " | " in text:
+        top_part, bottom_part = text.split(" | ", 1)
+        return top_part.strip(), "", bottom_part.strip()
+
+    return text, "", ""
+
+
 class RoundedMediaWidget(QtWidgets.QWidget):
-    """Lightweight media canvas that paints QImage/QPixmap frames directly with a cached rounded clip."""
+    """Lightweight media canvas that paints QImage/QPixmap frames and an optional cached text overlay."""
 
     def __init__(self, parent: QtWidgets.QWidget | None = None, radius: int = 12) -> None:
         super().__init__(parent)
@@ -220,8 +268,17 @@ class RoundedMediaWidget(QtWidgets.QWidget):
         self._image: QtGui.QImage | None = None
         self._pixmap: QtGui.QPixmap | None = None
         self._fallback_text: str = ""
+        self._caption: str = ""
+        self._caption_pm = QtGui.QPixmap()
         self._clip_path = QtGui.QPainterPath()
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
+    def set_caption(self, text: str) -> None:
+        clean = text.strip()
+        if clean != self._caption:
+            self._caption = clean
+            self._caption_pm = QtGui.QPixmap()
+            self.update()
 
     def set_image(self, image: QtGui.QImage) -> None:
         self._image = image
@@ -241,10 +298,104 @@ class RoundedMediaWidget(QtWidgets.QWidget):
         self._fallback_text = text
         self.update()
 
+    @staticmethod
+    def _draw_outlined_text(
+        painter: QtGui.QPainter, rect: QtCore.QRect, flags: int, text: str
+    ) -> None:
+        """Draw crisp white text with a solid dark outline for legibility over any video frame."""
+        painter.setPen(QtGui.QColor(0, 0, 0, 235))
+        for dx, dy in ((-1, -1), (1, -1), (-1, 1), (1, 1), (0, 2), (0, -1), (-2, 0), (2, 0)):
+            painter.drawText(rect.translated(dx, dy), flags, text)
+        painter.setPen(QtGui.QColor("#ffffff"))
+        painter.drawText(rect, flags, text)
+
+    def _rebuild_caption_cache(self) -> None:
+        """Pre-render top/center/bottom outlined captions + gradient scrims once per size change."""
+        if not self._caption or self.width() <= 0 or self.height() <= 0:
+            self._caption_pm = QtGui.QPixmap()
+            return
+
+        top_txt, center_txt, bottom_txt = parse_caption_layout(self._caption)
+        if not (top_txt or center_txt or bottom_txt):
+            self._caption_pm = QtGui.QPixmap()
+            return
+
+        w, h = self.width(), self.height()
+        pm = QtGui.QPixmap(w, h)
+        pm.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pm)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing)
+
+        font_px = max(12, min(22, int(w * 0.058)))
+        font = QtGui.QFont(self.font())
+        font.setPixelSize(font_px)
+        font.setWeight(QtGui.QFont.Weight.ExtraBold)
+        painter.setFont(font)
+
+        pad_x = max(8, int(w * 0.045))
+        pad_y = max(8, int(h * 0.045))
+        text_w = max(40, w - pad_x * 2)
+        max_slot_h = max(font_px * 2, int(h * 0.42))
+
+        if top_txt:
+            flags = (
+                int(QtCore.Qt.AlignmentFlag.AlignHCenter)
+                | int(QtCore.Qt.AlignmentFlag.AlignTop)
+                | int(QtCore.Qt.TextFlag.TextWordWrap)
+            )
+            bounds = painter.boundingRect(QtCore.QRect(pad_x, 0, text_w, max_slot_h), flags, top_txt)
+            text_h = min(max_slot_h, bounds.height() + 4)
+            scrim_h = min(h, text_h + pad_y + max(24, int(h * 0.14)))
+            grad = QtGui.QLinearGradient(0, 0, 0, scrim_h)
+            grad.setColorAt(0.0, QtGui.QColor(0, 0, 0, 190))
+            grad.setColorAt(0.55, QtGui.QColor(0, 0, 0, 100))
+            grad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 0))
+            painter.fillRect(QtCore.QRect(0, 0, w, scrim_h), grad)
+            self._draw_outlined_text(painter, QtCore.QRect(pad_x, pad_y, text_w, text_h), flags, top_txt)
+
+        if center_txt:
+            flags = (
+                int(QtCore.Qt.AlignmentFlag.AlignHCenter)
+                | int(QtCore.Qt.AlignmentFlag.AlignVCenter)
+                | int(QtCore.Qt.TextFlag.TextWordWrap)
+            )
+            bounds = painter.boundingRect(QtCore.QRect(pad_x, 0, text_w, max_slot_h), flags, center_txt)
+            text_h = min(max_slot_h, bounds.height() + 6)
+            box_y = max(pad_y, (h - text_h) // 2)
+            pill = QtCore.QRectF(pad_x - 4, box_y - 4, text_w + 8, text_h + 8)
+            painter.setPen(QtCore.Qt.PenStyle.NoPen)
+            painter.setBrush(QtGui.QColor(0, 0, 0, 95))
+            painter.drawRoundedRect(pill, 10, 10)
+            self._draw_outlined_text(painter, QtCore.QRect(pad_x, box_y, text_w, text_h), flags, center_txt)
+
+        if bottom_txt:
+            flags = (
+                int(QtCore.Qt.AlignmentFlag.AlignHCenter)
+                | int(QtCore.Qt.AlignmentFlag.AlignBottom)
+                | int(QtCore.Qt.TextFlag.TextWordWrap)
+            )
+            bounds = painter.boundingRect(QtCore.QRect(pad_x, 0, text_w, max_slot_h), flags, bottom_txt)
+            text_h = min(max_slot_h, bounds.height() + 4)
+            scrim_h = min(h, text_h + pad_y + max(24, int(h * 0.14)))
+            scrim_top = h - scrim_h
+            grad = QtGui.QLinearGradient(0, scrim_top, 0, h)
+            grad.setColorAt(0.0, QtGui.QColor(0, 0, 0, 0))
+            grad.setColorAt(0.45, QtGui.QColor(0, 0, 0, 105))
+            grad.setColorAt(1.0, QtGui.QColor(0, 0, 0, 195))
+            painter.fillRect(QtCore.QRect(0, scrim_top, w, scrim_h), grad)
+            self._draw_outlined_text(
+                painter, QtCore.QRect(pad_x, h - text_h - pad_y, text_w, text_h), flags, bottom_txt
+            )
+
+        painter.end()
+        self._caption_pm = pm
+
     def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
         path = QtGui.QPainterPath()
         path.addRoundedRect(QtCore.QRectF(0, 0, self.width(), self.height()), self._radius, self._radius)
         self._clip_path = path
+        self._caption_pm = QtGui.QPixmap()
         super().resizeEvent(event)
 
     def paintEvent(self, event: QtGui.QPaintEvent) -> None:
@@ -264,6 +415,13 @@ class RoundedMediaWidget(QtWidgets.QWidget):
         elif self._fallback_text:
             painter.setPen(QtGui.QColor("#ffffff"))
             painter.drawText(self.rect(), QtCore.Qt.AlignmentFlag.AlignCenter, self._fallback_text)
+
+        if self._caption:
+            if self._caption_pm.isNull() or self._caption_pm.size() != self.size():
+                self._rebuild_caption_cache()
+            if not self._caption_pm.isNull():
+                painter.drawPixmap(0, 0, self._caption_pm)
+
         painter.end()
 
 
@@ -370,13 +528,12 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self._corner = corner
         self._calib_x = pos_x
         self._calib_y = pos_y
-        self._has_caption = bool(caption.strip())
-        self._caption_h = 22 if self._has_caption else 0
+        self._caption_h = 0
 
         self._max_media_w = max(100, self._max_box_w - FRAME_PAD * 2)
         self._max_media_h = max(
             70,
-            self._max_box_h - FRAME_PAD * 2 - HEADER_H - HEADER_GAP - self._caption_h,
+            self._max_box_h - FRAME_PAD * 2 - HEADER_H - HEADER_GAP,
         )
         self._fitted_media_w = self._max_media_w
         self._fitted_media_h = self._max_media_h
@@ -452,19 +609,9 @@ class PcOverlayWindow(QtWidgets.QWidget):
         header_row.addWidget(close_btn)
         layout.addLayout(header_row)
 
-        self._caption_label: QtWidgets.QLabel | None = None
-        if self._has_caption:
-            cap = ShadowLabel(caption.strip(), self._card)
-            cap.setStyleSheet(
-                "color: rgba(255, 255, 255, 235); font-size: 11px; font-weight: 500; background: transparent; padding: 0px 4px;"
-            )
-            cap.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
-            cap.setWordWrap(True)
-            cap.setMaximumHeight(self._caption_h)
-            layout.addWidget(cap)
-            self._caption_label = cap
-
         self._media_widget = RoundedMediaWidget(self._card, radius=12)
+        if caption.strip():
+            self._media_widget.set_caption(caption.strip())
         layout.addWidget(self._media_widget, alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
 
         if media_type == "video":

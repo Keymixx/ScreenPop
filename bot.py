@@ -1,3 +1,10 @@
+"""Core Discord listener, WebSocket relay server/client, and local media delivery engine for ScreenPop.
+
+Handles media extraction from Discord messages (attachments, GIFs, embeds, Instagram Reels,
+TikToks, YouTube Shorts), parallel prefetching, yt-dlp/ffmpeg resolution, WebSocket fan-out
+with live presence tracking, and delivery to the local PC overlay and/or Android TV (TvOverlay).
+"""
+
 import asyncio
 import base64
 import hmac
@@ -157,8 +164,8 @@ def load_config_from_env(env_path: Path = ENV_FILE) -> BotConfig:
         enable_pc=_parse_bool(os.getenv("ENABLE_PC"), True),
         pc_video_sound=_parse_bool(os.getenv("PC_VIDEO_SOUND"), True),
         pc_video_volume=max(0, min(100, _parse_int(os.getenv("PC_VIDEO_VOLUME"), 80))),
-        pc_overlay_width=max(220, min(1400, _parse_int(os.getenv("PC_OVERLAY_WIDTH"), 380))),
-        pc_overlay_height=max(160, min(1000, _parse_int(os.getenv("PC_OVERLAY_HEIGHT"), 300))),
+        pc_overlay_width=max(160, min(1400, _parse_int(os.getenv("PC_OVERLAY_WIDTH"), 380))),
+        pc_overlay_height=max(120, min(1000, _parse_int(os.getenv("PC_OVERLAY_HEIGHT"), 300))),
         pc_overlay_x=_parse_optional_int(os.getenv("PC_OVERLAY_X")),
         pc_overlay_y=_parse_optional_int(os.getenv("PC_OVERLAY_Y")),
         enable_relay=_parse_bool(os.getenv("ENABLE_RELAY"), True),
@@ -172,7 +179,7 @@ def load_config_from_env(env_path: Path = ENV_FILE) -> BotConfig:
 
 
 def save_ui_settings_to_env(config: BotConfig, env_path: Path = ENV_FILE) -> None:
-    """Met à jour les réglages modifiés dans l'UI dans .env sans toucher au reste du fichier."""
+    """Persist UI-modified settings into `.env` without overwriting unrelated entries."""
     updates = {
         "APP_MODE": config.app_mode,
         "SHIELD_IP": config.shield_ip,
@@ -220,7 +227,7 @@ def save_ui_settings_to_env(config: BotConfig, env_path: Path = ENV_FILE) -> Non
 
 
 def parse_invite_string(raw: str) -> tuple[str, str]:
-    """Parse une URL ou un code d'invitation ScreenPop (ex: screenpop://xxx.trycloudflare.com/ws#mdp)."""
+    """Parse a ScreenPop invite link or server URL (e.g. `screenpop://host/ws#password`)."""
     text = raw.strip()
     if not text:
         return "", ""
@@ -481,8 +488,43 @@ async def detect_ffmpeg_h264_encoder() -> str | None:
     return None
 
 
+_CACHED_COOKIES_PATH: Path | None = None
+_CACHED_COOKIES_B64: str = ""
+
+
+def _resolve_ytdlp_cookies_file() -> str | None:
+    """Return a path to a Netscape cookies file from `YTDLP_COOKIES_FILE` or `YTDLP_COOKIES_B64`."""
+    global _CACHED_COOKIES_PATH, _CACHED_COOKIES_B64
+
+    cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
+    if cookies_file and Path(cookies_file).exists():
+        return cookies_file
+
+    cookies_b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    if not cookies_b64:
+        return None
+
+    if _CACHED_COOKIES_PATH and _CACHED_COOKIES_PATH.exists() and _CACHED_COOKIES_B64 == cookies_b64:
+        return str(_CACHED_COOKIES_PATH)
+
+    try:
+        decoded = base64.b64decode(cookies_b64)
+        tmp_path = Path(tempfile.gettempdir()) / f"screenpop-cookies-{os.getpid()}.txt"
+        tmp_path.write_bytes(decoded)
+        if sys.platform != "win32":
+            try:
+                tmp_path.chmod(0o600)
+            except OSError:
+                pass
+        _CACHED_COOKIES_PATH = tmp_path
+        _CACHED_COOKIES_B64 = cookies_b64
+        return str(tmp_path)
+    except Exception:
+        return None
+
+
 def normalize_reel_url(url: str) -> str:
-    """Convertit les variantes proxy (kkinstagram, vxinstagram...) en URL instagram.com standard pour yt-dlp."""
+    """Convert third-party Instagram proxy domains (e.g. kkinstagram, vxinstagram) back to `instagram.com`."""
     return re.sub(
         r"^(https?://(?:www\.|m\.)?)(?:(?:kk|vx|dd|ee|zz)instagram\.com|instagramez\.com)(/)",
         r"\1instagram.com\2",
@@ -492,14 +534,15 @@ def normalize_reel_url(url: str) -> str:
 
 
 def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
-    # Exclut HEVC/H.265 (bytevc1 sur TikTok), non décodé par FFmpeg Fedora ni Windows sans extension HEVC
+    """Build yt-dlp options that exclude HEVC/H.265, cap resolution to 1080p, and prefer original audio."""
+    # Exclude HEVC/H.265 (e.g. TikTok bytevc1), which stock Fedora FFmpeg and Windows without HEVC extension cannot decode
     no_hevc = "[vcodec!*=hev][vcodec!*=hvc][vcodec!*=265]"
-    # Autorise le 1080p paysage (1920x1080) ET portrait (1080x1920) tout en bloquant la 4K
+    # Allow both 1080p landscape (1920x1080) and portrait (1080x1920) while skipping 4K streams
     max_res = "[width<=1920][height<=1920]"
     if allow_merge and shutil.which("ffmpeg"):
-        # 1) Flux DASH séparés (YouTube Shorts / Instagram) fusionnés en MP4 (audio original prioritaire)
-        # 2) Flux déjà muxés H.264/non-HEVC (ex. TikTok MP4 H.264+AAC sans watermark)
-        # 3) Repli large en dernier recours
+        # 1) Separate DASH streams (YouTube Shorts / Instagram) merged into MP4 with original audio preferred
+        # 2) Pre-muxed non-HEVC streams (e.g. TikTok H.264 + AAC without watermark)
+        # 3) Broad fallback
         fmt = (
             f"bv{max_res}[ext=mp4]{no_hevc}+ba[format_note*=original][ext=m4a]/"
             f"bv{max_res}[ext=mp4]{no_hevc}+ba[ext=m4a]/"
@@ -511,7 +554,7 @@ def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
             "bv*+ba/b"
         )
     else:
-        # Format déjà muxé non-HEVC en priorité ; repli vidéo seule uniquement si la plateforme n'offre que du DASH sans ffmpeg
+        # Prefer pre-muxed non-HEVC MP4; fall back to video-only only if the platform exposes DASH without ffmpeg
         fmt = (
             f"b{max_res}[ext=mp4]{no_hevc}/"
             f"b[ext=mp4]{no_hevc}/"
@@ -530,20 +573,28 @@ def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
     }
     if allow_merge and shutil.which("ffmpeg"):
         opts["merge_output_format"] = "mp4"
-    cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
-    if cookies_file and Path(cookies_file).exists():
+    cookies_file = _resolve_ytdlp_cookies_file()
+    if cookies_file:
         opts["cookiefile"] = cookies_file
+    else:
+        browser = os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip()
+        if browser:
+            # Supports "firefox", "chrome", "brave", or "browser:profile"
+            parts = tuple(p.strip() for p in browser.split(":", 1) if p.strip())
+            if parts:
+                opts["cookiesfrombrowser"] = parts
     return opts
 
 
 async def extract_video_url_with_ytdlp(url: str) -> str | None:
-    """Extrait l'URL MP4 directe (avec son) via yt-dlp sans bloquer asyncio."""
+    """Extract a direct MP4 stream URL with audio via yt-dlp without blocking the event loop."""
     try:
         import yt_dlp
     except ImportError:
         return None
 
     clean_url = normalize_reel_url(url)
+    is_instagram = bool(INSTAGRAM_URL_RE.match(clean_url))
 
     def _run() -> str | None:
         opts = _ytdlp_base_opts(allow_merge=False)
@@ -553,24 +604,27 @@ async def extract_video_url_with_ytdlp(url: str) -> str | None:
                 return None
             if "entries" in info and info["entries"]:
                 info = info["entries"][0]
-            # Ne renvoie jamais un flux vidéo-only sans piste audio : laisse le client fusionner vidéo+audio
+            # Never return a video-only stream without audio: let clients merge video+audio instead
             if info.get("acodec") == "none":
                 return None
             direct_url = info.get("url")
-            # Si le flux exige des headers/cookies spéciaux (ex. TikTok), on laisse le client télécharger
+            if not direct_url or not isinstance(direct_url, str):
+                return None
+            # Instagram CDN URLs are pre-signed and downloadable without cookies even when extracted with cookies
             headers = info.get("http_headers") or {}
-            if direct_url and isinstance(direct_url, str) and not headers.get("Cookie"):
+            if is_instagram or not headers.get("Cookie"):
                 return direct_url
         return None
 
     try:
         return await asyncio.to_thread(_run)
-    except Exception:
+    except Exception as exc:
+        log.warning("Server-side yt-dlp extraction failed for %s: %s", clean_url, exc)
         return None
 
 
 async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
-    """Télécharge un Reel / TikTok / Short directement en MP4 avec son via yt-dlp."""
+    """Download an Instagram Reel, TikTok, or YouTube Short as an MP4 with audio via yt-dlp."""
     try:
         import yt_dlp
     except ImportError as exc:
@@ -606,7 +660,7 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
 async def resolve_reel_for_broadcast(
     url: str, session: aiohttp.ClientSession | None = None
 ) -> tuple[MediaType, str]:
-    """Tente d'extraire le MP4 via yt-dlp côté serveur ; sinon renvoie ('reel', url) aux clients."""
+    """Attempt server-side MP4 extraction via yt-dlp; fall back to broadcasting `('reel', url)` to clients."""
     clean_url = normalize_reel_url(url)
     if INSTAGRAM_URL_RE.match(clean_url):
         direct = await extract_video_url_with_ytdlp(clean_url)
@@ -616,7 +670,7 @@ async def resolve_reel_for_broadcast(
 
 
 async def probe_video_duration(file_path: Path) -> int | None:
-    """Mesure la durée réelle d'une vidéo en secondes via ffprobe (si disponible)."""
+    """Measure the real duration of a video file in seconds using `ffprobe` when available."""
     if not shutil.which("ffprobe") or not file_path.exists():
         return None
     try:
@@ -645,9 +699,9 @@ async def probe_video_duration(file_path: Path) -> int | None:
 
 
 class LocalMediaDeliverer:
-    """Gère la file d'attente et l'affichage local (PC et/ou Android TV Shield).
+    """Manage the playback queue and local delivery to the PC overlay and/or Android TV (TvOverlay).
 
-    Partagé entre le mode Hôte et le mode Ami (Client).
+    Shared between host mode and relay client mode.
     """
 
     def __init__(
@@ -1069,7 +1123,7 @@ class LocalMediaDeliverer:
 
 
 class RelayServer:
-    """Serveur WebSocket embarqué + tunnel Cloudflare optionnel pour diffuser aux amis."""
+    """Embedded WebSocket relay server with optional Cloudflare Quick Tunnel for broadcasting to clients."""
 
     def __init__(
         self,
@@ -1295,7 +1349,7 @@ class RelayServer:
 
 
 class ShieldMediaBot(discord.Client):
-    """Mode Hôte : écoute Discord, affiche localement et diffuse en direct aux amis."""
+    """Host mode Discord client that listens to a channel, displays media locally, and relays it to clients."""
 
     def __init__(
         self,
@@ -1482,7 +1536,7 @@ class ShieldMediaBot(discord.Client):
 
 
 class RelayClient:
-    """Mode Ami (Client) : se connecte au serveur relais sans aucun token Discord."""
+    """Client mode WebSocket receiver that connects to a ScreenPop relay server without a Discord token."""
 
     def __init__(
         self,

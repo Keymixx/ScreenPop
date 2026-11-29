@@ -442,11 +442,11 @@ class PcOverlayWindow(QtWidgets.QWidget):
         self._player = QtMultimedia.QMediaPlayer(self)
         self._player.setAudioOutput(self._audio_output)
         self._player.setVideoSink(self._video_sink)
+        self._apply_audio_state()
         self._player.setLoops(
             QtMultimedia.QMediaPlayer.Loops.Infinite if loop else 1
         )
-        if not loop:
-            self._player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self._player.mediaStatusChanged.connect(self._on_media_status_changed)
         self._player.errorOccurred.connect(self._on_video_error)
         self._player.setSource(QtCore.QUrl.fromLocalFile(str(file_path)))
         self._player.play()
@@ -457,6 +457,13 @@ class PcOverlayWindow(QtWidgets.QWidget):
         muted = (not self._sound_enabled) or self._volume <= 0
         self._audio_output.setMuted(muted)
         self._audio_output.setVolume(0.0 if muted else self._volume / 100.0)
+
+    def _on_media_status_changed(self, status: QtMultimedia.QMediaPlayer.MediaStatus) -> None:
+        if status == QtMultimedia.QMediaPlayer.MediaStatus.LoadedMedia:
+            self._apply_audio_state()
+        elif status == QtMultimedia.QMediaPlayer.MediaStatus.EndOfMedia:
+            if self._player and self._player.loops() != QtMultimedia.QMediaPlayer.Loops.Infinite:
+                self.dismiss()
 
     def _start_stdin_listener(self) -> None:
         if sys.stdin is None:
@@ -499,10 +506,6 @@ class PcOverlayWindow(QtWidgets.QWidget):
             event.accept()
             return
         super().wheelEvent(event)
-
-    def _on_media_status_changed(self, status: QtMultimedia.QMediaPlayer.MediaStatus) -> None:
-        if status == QtMultimedia.QMediaPlayer.MediaStatus.EndOfMedia:
-            self.dismiss()
 
     def _on_video_error(self, *args: object) -> None:
         QtCore.QTimer.singleShot(1500, self.dismiss)

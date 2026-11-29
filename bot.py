@@ -491,15 +491,23 @@ def normalize_reel_url(url: str) -> str:
     )
 
 
-def _ytdlp_base_opts() -> dict[str, object]:
+def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
+    if allow_merge and shutil.which("ffmpeg"):
+        # Fusionne vidéo + audio (DASH Instagram / YouTube Shorts) pour garantir le son
+        fmt = "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b"
+    else:
+        # Format déjà muxé (vidéo + audio dans un seul fichier, jamais vidéo-only)
+        fmt = "b[ext=mp4]/b"
     opts: dict[str, object] = {
-        "format": "best[ext=mp4][vcodec!=none][acodec!=none]/best[ext=mp4]/best",
+        "format": fmt,
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 12,
         "max_filesize": MAX_DOWNLOAD_BYTES,
     }
+    if allow_merge and shutil.which("ffmpeg"):
+        opts["merge_output_format"] = "mp4"
     cookies_file = os.getenv("YTDLP_COOKIES_FILE", "").strip()
     if cookies_file and Path(cookies_file).exists():
         opts["cookiefile"] = cookies_file
@@ -507,7 +515,7 @@ def _ytdlp_base_opts() -> dict[str, object]:
 
 
 async def extract_video_url_with_ytdlp(url: str) -> str | None:
-    """Extrait l'URL MP4 directe via yt-dlp (sans bloquer la boucle asyncio)."""
+    """Extrait l'URL MP4 directe (avec son) via yt-dlp sans bloquer asyncio."""
     try:
         import yt_dlp
     except ImportError:
@@ -516,13 +524,16 @@ async def extract_video_url_with_ytdlp(url: str) -> str | None:
     clean_url = normalize_reel_url(url)
 
     def _run() -> str | None:
-        opts = _ytdlp_base_opts()
+        opts = _ytdlp_base_opts(allow_merge=False)
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
             if not info:
                 return None
             if "entries" in info and info["entries"]:
                 info = info["entries"][0]
+            # Ne renvoie jamais un flux vidéo-only sans piste audio : laisse le client fusionner vidéo+audio
+            if info.get("acodec") == "none":
+                return None
             direct_url = info.get("url")
             # Si le flux exige des headers/cookies spéciaux (ex. TikTok), on laisse le client télécharger
             headers = info.get("http_headers") or {}
@@ -537,7 +548,7 @@ async def extract_video_url_with_ytdlp(url: str) -> str | None:
 
 
 async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
-    """Télécharge un Reel / TikTok / Short directement en MP4 local via yt-dlp."""
+    """Télécharge un Reel / TikTok / Short directement en MP4 avec son via yt-dlp."""
     try:
         import yt_dlp
     except ImportError as exc:
@@ -550,7 +561,7 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
     template = str(dest_dir / f"reel-{token}.%(ext)s")
 
     def _run() -> Path:
-        opts = _ytdlp_base_opts()
+        opts = _ytdlp_base_opts(allow_merge=True)
         opts["outtmpl"] = template
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(clean_url, download=True)

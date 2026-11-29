@@ -52,7 +52,7 @@ ENV_FILE = PROJECT_DIR / ".env"
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 INSTAGRAM_URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/"
-    r"(?:reel|reels|p|tv|share/reel|share/p)/[^\s<>\"')]+",
+    r"(?:(?:[^/\s]+/)?(?:reel|reels|p|tv)|share)/[^\s<>\"')]+",
     re.IGNORECASE,
 )
 TIKTOK_PHOTO_URL_RE = re.compile(
@@ -65,7 +65,7 @@ TIKTOK_SHORT_URL_RE = re.compile(
 )
 REEL_SHORT_URL_RE = re.compile(
     r"https?://(?:"
-    r"(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/(?:reel|reels|p|tv|share/reel|share/p)/"
+    r"(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/(?:(?:[^/\s]+/)?(?:reel|reels|p|tv)|share)/"
     r"|(?:(?:www|m|vm|vt)\.)?tiktok\.com/"
     r"|(?:www\.|m\.)?youtube\.com/shorts/"
     r")[^\s<>\"')]+",
@@ -538,6 +538,59 @@ def _resolve_ytdlp_cookies_file() -> str | None:
         return None
 
 
+INSTAGRAM_SHORTCODE_RE = re.compile(
+    r"instagram\.com/(?:[^/\s]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+
+
+class _NoVideoInPostError(Exception):
+    """Internal signal raised when an Instagram post contains only photo(s) and no video."""
+
+
+def extract_instagram_shortcode(url: str) -> str | None:
+    """Extract the post/reel shortcode from a normalized Instagram URL."""
+    m = INSTAGRAM_SHORTCODE_RE.search(normalize_reel_url(url))
+    return m.group(1) if m else None
+
+
+async def resolve_instagram_photo_url(
+    url: str, session: aiohttp.ClientSession | None = None
+) -> str | None:
+    """Resolve an Instagram photo post (`/p/<shortcode>`) to its direct CDN JPEG URL."""
+    shortcode = extract_instagram_shortcode(url)
+    if not shortcode:
+        return None
+    media_url = f"https://www.instagram.com/p/{shortcode}/media/?size=l"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    try:
+        if session is not None:
+            async with session.get(
+                media_url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status < 400 and ctype.startswith("image/"):
+                    return str(resp.url)
+        else:
+            import urllib.request
+
+            def _fetch() -> str | None:
+                req = urllib.request.Request(media_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if resp.status < 400 and ctype.startswith("image/"):
+                        return str(resp.url)
+                return None
+
+            return await asyncio.to_thread(_fetch)
+    except Exception as exc:
+        log.warning("Instagram photo resolution failed for %s: %s", url, exc)
+    return None
+
+
 def normalize_reel_url(url: str) -> str:
     """Convert third-party Instagram proxy domains (e.g. kkinstagram, vxinstagram) back to `instagram.com`."""
     return re.sub(
@@ -548,7 +601,7 @@ def normalize_reel_url(url: str) -> str:
     )
 
 
-def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
+def _ytdlp_base_opts(allow_merge: bool = False, use_cookies: bool = True) -> dict[str, object]:
     """Build yt-dlp options that exclude HEVC/H.265, prefer lightweight 720p H.264, and fall back to 1080p."""
     # Exclude HEVC/H.265 (e.g. TikTok bytevc1), which stock Fedora FFmpeg and Windows without HEVC extension cannot decode
     no_hevc = "[vcodec!*=hev][vcodec!*=hvc][vcodec!*=265]"
@@ -593,16 +646,17 @@ def _ytdlp_base_opts(allow_merge: bool = False) -> dict[str, object]:
     }
     if allow_merge and shutil.which("ffmpeg"):
         opts["merge_output_format"] = "mp4"
-    cookies_file = _resolve_ytdlp_cookies_file()
-    if cookies_file:
-        opts["cookiefile"] = cookies_file
-    else:
-        browser = os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip()
-        if browser:
-            # Supports "firefox", "chrome", "brave", or "browser:profile"
-            parts = tuple(p.strip() for p in browser.split(":", 1) if p.strip())
-            if parts:
-                opts["cookiesfrombrowser"] = parts
+    if use_cookies:
+        cookies_file = _resolve_ytdlp_cookies_file()
+        if cookies_file:
+            opts["cookiefile"] = cookies_file
+        else:
+            browser = os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip()
+            if browser:
+                # Supports "firefox", "chrome", "brave", or "browser:profile"
+                parts = tuple(p.strip() for p in browser.split(":", 1) if p.strip())
+                if parts:
+                    opts["cookiesfrombrowser"] = parts
     return opts
 
 
@@ -616,12 +670,13 @@ async def extract_video_url_with_ytdlp(url: str) -> str | None:
     clean_url = normalize_reel_url(url)
     is_instagram = bool(INSTAGRAM_URL_RE.match(clean_url))
 
-    def _run() -> str | None:
-        opts = _ytdlp_base_opts(allow_merge=False)
+    def _run(use_cookies: bool) -> tuple[str | None, bool]:
+        opts = _ytdlp_base_opts(allow_merge=False, use_cookies=use_cookies)
+        had_cookies = bool(opts.get("cookiefile") or opts.get("cookiesfrombrowser"))
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
             if not info:
-                return None
+                return None, had_cookies
             if "entries" in info and info["entries"]:
                 info = info["entries"][0]
             # Never return a video-only stream without audio: try finding a progressive MP4 with audio first
@@ -643,18 +698,32 @@ async def extract_video_url_with_ytdlp(url: str) -> str | None:
                     info.get("format_id"),
                     info.get("acodec"),
                 )
-                return None
+                return None, had_cookies
             # Instagram CDN URLs are pre-signed and downloadable without cookies even when extracted with cookies
             headers = info.get("http_headers") or {}
             if is_instagram or not headers.get("Cookie"):
-                return direct_url
-        return None
+                return direct_url, had_cookies
+        return None, had_cookies
 
     try:
-        return await asyncio.to_thread(_run)
+        direct, _ = await asyncio.to_thread(_run, True)
+        if direct:
+            return direct
     except Exception as exc:
-        log.warning("Server-side yt-dlp extraction failed for %s: %s", clean_url, exc)
-        return None
+        if "no video in this post" in str(exc).lower():
+            raise _NoVideoInPostError(str(exc)) from exc
+        log.warning("Server-side yt-dlp extraction failed for %s (with cookies): %s", clean_url, exc)
+        # If cookies expired or were challenged, retry anonymously so public Reels still work
+        if _resolve_ytdlp_cookies_file() or os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip():
+            try:
+                direct, _ = await asyncio.to_thread(_run, False)
+                if direct:
+                    return direct
+            except Exception as exc2:
+                if "no video in this post" in str(exc2).lower():
+                    raise _NoVideoInPostError(str(exc2)) from exc2
+                log.warning("Anonymous yt-dlp fallback also failed for %s: %s", clean_url, exc2)
+    return None
 
 
 async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
@@ -670,8 +739,8 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
     token = uuid.uuid4().hex
     template = str(dest_dir / f"reel-{token}.%(ext)s")
 
-    def _run() -> Path:
-        opts = _ytdlp_base_opts(allow_merge=True)
+    def _run(use_cookies: bool) -> Path:
+        opts = _ytdlp_base_opts(allow_merge=True, use_cookies=use_cookies)
         opts["outtmpl"] = template
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(clean_url, download=True)
@@ -688,7 +757,12 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
             return matches[0]
         raise RuntimeError("Fichier vidéo introuvable après téléchargement yt-dlp.")
 
-    return await asyncio.to_thread(_run)
+    try:
+        return await asyncio.to_thread(_run, True)
+    except Exception:
+        if _resolve_ytdlp_cookies_file() or os.getenv("YTDLP_COOKIES_FROM_BROWSER", "").strip():
+            return await asyncio.to_thread(_run, False)
+        raise
 
 
 async def resolve_tiktok_photo_images(
@@ -732,12 +806,17 @@ async def resolve_tiktok_photo_images(
 async def resolve_reel_for_broadcast(
     url: str, session: aiohttp.ClientSession | None = None
 ) -> list[tuple[MediaType, str]]:
-    """Resolve Instagram Reels and TikTok photo slideshows server-side; fall back to `('reel', url)`."""
+    """Resolve Instagram Reels/photos and TikTok photo slideshows server-side; fall back to `('reel', url)`."""
     clean_url = normalize_reel_url(url)
     if INSTAGRAM_URL_RE.match(clean_url):
-        direct = await extract_video_url_with_ytdlp(clean_url)
-        if direct:
-            return [("video", direct)]
+        try:
+            direct = await extract_video_url_with_ytdlp(clean_url)
+            if direct:
+                return [("video", direct)]
+        except _NoVideoInPostError:
+            img_url = await resolve_instagram_photo_url(clean_url, session=session)
+            if img_url:
+                return [("image", img_url)]
         return [("reel", clean_url)]
 
     check_url = clean_url
@@ -925,12 +1004,17 @@ class LocalMediaDeliverer:
             try:
                 return await download_reel_with_ytdlp(url, self.temp_dir)
             except Exception as exc:
-                if "tiktok.com" in url.lower() and "unsupported url" in str(exc).lower():
+                err_low = str(exc).lower()
+                if "tiktok.com" in url.lower() and "unsupported url" in err_low:
                     imgs = await resolve_tiktok_photo_images(
                         url, session=self.http_session, max_images=1
                     )
                     if imgs:
                         return await self._download_to_temp(imgs[0], "image")
+                if INSTAGRAM_URL_RE.match(url) and "no video in this post" in err_low:
+                    img_url = await resolve_instagram_photo_url(url, session=self.http_session)
+                    if img_url:
+                        return await self._download_to_temp(img_url, "image")
                 raise
 
         headers = {"User-Agent": "Mozilla/5.0"}

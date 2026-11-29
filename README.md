@@ -22,7 +22,7 @@
 ScreenPop is heavily inspired by **Cacabox's LiveChat**, built with the same spirit of sharing live reactions on screen with friends — while expanding it with additional features:
 
 - **Android TV / NVIDIA Shield** support via *TvOverlay* (toggleable independently from your PC)
-- **Instagram Reels, TikTok** *(videos & `/photo/` carousels)*, and **YouTube Shorts** directly from Discord links
+- **Instagram Reels & Photos, TikTok** *(videos & `/photo/` carousels)*, **YouTube Shorts**, **X / Twitter** *(videos, GIFs & photos)*, and **Snapchat** *(Memories & Spotlight links)* directly from Discord links
 - **Live meme captions overlaid directly on videos & images** (`[up]`, `[down]`, `[mid]`, or `Top | Bottom`)
 - **Frosted-glass shrink-wrap UI**, multi-monitor & small-screen visual calibration, live presence, and one-click GitHub updates
 

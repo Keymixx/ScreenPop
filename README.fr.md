@@ -22,7 +22,7 @@
 ScreenPop est grandement inspiré du **LiveChat de la Cacabox**, dans le même esprit de partage de médias en direct entre amis sur son écran — tout en y ajoutant plusieurs fonctionnalités dédiées :
 
 - **Support Android TV / NVIDIA Shield** via *TvOverlay* *(activable indépendamment du PC)*
-- **Instagram Reels, TikTok** *(vidéos & carrousels `/photo/`)* et **YouTube Shorts** directement par lien Discord
+- **Instagram Reels & photos, TikTok** *(vidéos & carrousels `/photo/`)*, **YouTube Shorts**, **X / Twitter** *(vidéos, GIFs & photos)* et **Snapchat** *(liens Memories & Spotlight)* directement par lien Discord
 - **Captions / textes mèmes en direct** incrustés directement par-dessus la vidéo ou la photo (`[up]`, `[down]`, `[mid]` ou `Haut | Bas`)
 - **Overlay *glass* ajusté au média**, calibration visuelle multi-écrans & petits écrans, présence en direct et mises à jour GitHub en 1 clic
 

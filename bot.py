@@ -65,12 +65,25 @@ TIKTOK_SHORT_URL_RE = re.compile(
     r"https?://(?:vm|vt)\.tiktok\.com/[^\s<>\"')]+",
     re.IGNORECASE,
 )
+TWITTER_URL_RE = re.compile(
+    r"https?://(?:(?:www|mobile)\.)?(?:(?:fx|vx|fixvx)?twitter\.com|(?:fixup)?x\.com)/"
+    r"([^/\s]+)/status/(\d+)",
+    re.IGNORECASE,
+)
+SNAPCHAT_URL_RE = re.compile(
+    r"https?://(?:(?:www|t|story)\.)?snapchat\.com/(?:t|spotlight|p|add|s)/[^\s<>\"')]+|"
+    r"https?://t\.snapchat\.com/[^\s<>\"')]+",
+    re.IGNORECASE,
+)
 REEL_SHORT_URL_RE = re.compile(
     r"https?://(?:"
     r"(?:www\.|m\.)?(?:(?:kk|vx|dd|ee|zz)?instagram\.com|instagramez\.com)/(?:(?:[^/\s]+/)?(?:reel|reels|p|tv)|share)/"
     r"|(?:(?:www|m|vm|vt)\.)?tiktok\.com/"
     r"|(?:www\.|m\.)?youtube\.com/shorts/"
-    r")[^\s<>\"')]+",
+    r"|(?:(?:www|mobile)\.)?(?:(?:fx|vx|fixvx)?twitter\.com|(?:fixup)?x\.com)/[^/\s]+/status/\d+"
+    r"|(?:(?:www|t|story)\.)?snapchat\.com/(?:t|spotlight|p|s)/"
+    r"|t\.snapchat\.com/"
+    r")[^\s<>\"')]*",
     re.IGNORECASE,
 )
 
@@ -613,13 +626,20 @@ async def resolve_instagram_photo_url(
 
 
 def normalize_reel_url(url: str) -> str:
-    """Convert third-party Instagram proxy domains (e.g. kkinstagram, vxinstagram) back to `instagram.com`."""
-    return re.sub(
+    """Convert third-party Instagram/Twitter proxy domains back to canonical URLs for yt-dlp."""
+    cleaned = re.sub(
         r"^(https?://(?:www\.|m\.)?)(?:(?:kk|vx|dd|ee|zz)instagram\.com|instagramez\.com)(/)",
         r"\1instagram.com\2",
         url,
         flags=re.IGNORECASE,
     )
+    cleaned = re.sub(
+        r"^(https?://(?:(?:www|mobile)\.)?)(?:(?:fx|vx|fixvx)twitter\.com|fixupx\.com)(/)",
+        r"\1x.com\2",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    return cleaned
 
 
 def _ytdlp_base_opts(allow_merge: bool = False, use_cookies: bool = True) -> dict[str, object]:
@@ -824,10 +844,182 @@ async def resolve_tiktok_photo_images(
     ][:max_images]
 
 
+async def resolve_twitter_media(
+    url: str,
+    session: aiohttp.ClientSession | None = None,
+    max_items: int = 4,
+) -> list[tuple[MediaType, str]]:
+    """Resolve X / Twitter videos, GIFs, and photos via the public FxTwitter JSON API."""
+    m = TWITTER_URL_RE.search(url)
+    if not m:
+        return []
+    user, tweet_id = m.group(1), m.group(2)
+    api_url = f"https://api.fxtwitter.com/{user}/status/{tweet_id}"
+    headers = {"User-Agent": "ScreenPop/1.0"}
+    try:
+        if session is not None:
+            async with session.get(
+                api_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)
+            ) as resp:
+                if resp.status >= 400:
+                    return []
+                payload = await resp.json(content_type=None)
+        else:
+            import urllib.request
+
+            def _fetch() -> dict:
+                req = urllib.request.Request(api_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+            payload = await asyncio.to_thread(_fetch)
+    except Exception as exc:
+        log.warning("FxTwitter resolution failed for %s: %s", url, exc)
+        return []
+
+    tweet = payload.get("tweet") if isinstance(payload, dict) else None
+    if not isinstance(tweet, dict):
+        return []
+    media = tweet.get("media") if isinstance(tweet.get("media"), dict) else {}
+    if not (media.get("videos") or media.get("photos")):
+        quote_tweet = tweet.get("quote") if isinstance(tweet.get("quote"), dict) else None
+        if quote_tweet and isinstance(quote_tweet.get("media"), dict):
+            media = quote_tweet["media"]
+
+    items: list[tuple[MediaType, str]] = []
+    for vid in media.get("videos") or []:
+        if not isinstance(vid, dict):
+            continue
+        vid_url = vid.get("url")
+        # Prefer a lightweight MP4 variant (~1-3 Mbps) when available
+        variants = [
+            v
+            for v in (vid.get("variants") or [])
+            if isinstance(v, dict)
+            and v.get("content_type") == "video/mp4"
+            and isinstance(v.get("url"), str)
+        ]
+        if variants:
+            variants.sort(key=lambda v: int(v.get("bitrate") or 0))
+            mid = [v for v in variants if int(v.get("bitrate") or 0) <= 2_500_000]
+            vid_url = (mid[-1] if mid else variants[-1])["url"]
+        if isinstance(vid_url, str) and vid_url.startswith(("http://", "https://")):
+            mtype: MediaType = "gifv" if str(vid.get("type", "")).lower() == "gif" else "video"
+            items.append((mtype, vid_url))
+
+    for photo in media.get("photos") or []:
+        if isinstance(photo, dict):
+            purl = photo.get("url")
+            if isinstance(purl, str) and purl.startswith(("http://", "https://")):
+                items.append(("image", purl))
+
+    return items[:max_items]
+
+
+async def resolve_snapchat_media(
+    url: str,
+    session: aiohttp.ClientSession | None = None,
+) -> list[tuple[MediaType, str]]:
+    """Resolve public Snapchat Memories / Spotlight / share links (`snapchat.com/t/...`, `t.snapchat.com/...`)."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        )
+    }
+    html_text = ""
+    final_url = url
+    try:
+        if session is not None:
+            async with session.get(
+                url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=12),
+            ) as resp:
+                final_url = str(resp.url)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status < 400:
+                    if ctype.startswith("video/"):
+                        return [("video", final_url)]
+                    if ctype.startswith("image/"):
+                        return [("image", final_url)]
+                    html_text = await resp.text(errors="ignore")
+        else:
+            import urllib.request
+
+            def _fetch() -> tuple[str, str, str]:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    return (
+                        str(resp.url),
+                        (resp.headers.get("Content-Type") or "").lower(),
+                        resp.read().decode("utf-8", errors="ignore"),
+                    )
+
+            final_url, ctype, html_text = await asyncio.to_thread(_fetch)
+            if ctype.startswith("video/"):
+                return [("video", final_url)]
+            if ctype.startswith("image/"):
+                return [("image", final_url)]
+    except Exception as exc:
+        log.warning("Snapchat page fetch failed for %s: %s", url, exc)
+
+    if html_text:
+        # 1) Open Graph / Twitter video meta tags
+        for pat in (
+            r'<meta[^>]+property=["\']og:video(?::secure_url)?["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:video(?::secure_url)?["\']',
+            r'<meta[^>]+name=["\']twitter:player:stream["\'][^>]+content=["\']([^"\']+)["\']',
+        ):
+            m = re.search(pat, html_text, re.IGNORECASE)
+            if m:
+                vid = html.unescape(m.group(1)).strip()
+                if vid.startswith(("http://", "https://")):
+                    return [("video", vid)]
+
+        # 2) Direct Snapchat CDN video URLs embedded in __NEXT_DATA__ or JSON-LD
+        for pat in (
+            r'"(?:contentUrl|mediaUrl|videoUrl)"\s*:\s*"(https://[^"]+sc-cdn\.net[^"]*(?:\.mp4|\.27|\bmedia\b)[^"]*)"',
+            r'(https://cf-st\.sc-cdn\.net/[^"\'\\<>\s]+\.mp4[^"\'\\<>\s]*)',
+        ):
+            m = re.search(pat, html_text)
+            if m:
+                vid = m.group(1).replace("\\u002F", "/").replace("\\/", "/")
+                if vid.startswith(("http://", "https://")):
+                    return [("video", vid)]
+
+    # 3) Try yt-dlp extraction (supports Snapchat Spotlight and public share pages)
+    try:
+        direct = await extract_video_url_with_ytdlp(final_url)
+        if direct:
+            return [("video", direct)]
+    except _NoVideoInPostError:
+        pass
+
+    # 4) Fallback to Open Graph photo for Snapchat photo Memories (skip generic Snapchat logos)
+    if html_text:
+        for pat in (
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+        ):
+            m = re.search(pat, html_text, re.IGNORECASE)
+            if m:
+                img = html.unescape(m.group(1)).strip()
+                if (
+                    img.startswith(("http://", "https://"))
+                    and "sc-cdn.net" in img
+                    and "snapchat_logo" not in img.lower()
+                ):
+                    return [("image", img)]
+
+    return []
+
+
 async def resolve_reel_for_broadcast(
     url: str, session: aiohttp.ClientSession | None = None
 ) -> list[tuple[MediaType, str]]:
-    """Resolve Instagram Reels/photos and TikTok photo slideshows server-side; fall back to `('reel', url)`."""
+    """Resolve Instagram, TikTok, Twitter/X, and Snapchat links server-side; fall back to `('reel', url)`."""
     clean_url = normalize_reel_url(url)
     if INSTAGRAM_URL_RE.match(clean_url):
         try:
@@ -838,6 +1030,24 @@ async def resolve_reel_for_broadcast(
             img_url = await resolve_instagram_photo_url(clean_url, session=session)
             if img_url:
                 return [("image", img_url)]
+        return [("reel", clean_url)]
+
+    if TWITTER_URL_RE.match(url):
+        tw_items = await resolve_twitter_media(url, session=session)
+        if tw_items:
+            return tw_items
+        try:
+            direct = await extract_video_url_with_ytdlp(clean_url)
+            if direct:
+                return [("video", direct)]
+        except _NoVideoInPostError:
+            pass
+        return [("reel", clean_url)]
+
+    if SNAPCHAT_URL_RE.match(clean_url):
+        snap_items = await resolve_snapchat_media(clean_url, session=session)
+        if snap_items:
+            return snap_items
         return [("reel", clean_url)]
 
     check_url = clean_url
@@ -1017,11 +1227,19 @@ class LocalMediaDeliverer:
             raise ValueError("URL média refusée (seuls http/https sont autorisés).")
 
         if media_type == "reel":
-            # Handle TikTok /photo/ slideshows directly (yt-dlp does not support TikTok photo mode)
+            # Handle TikTok /photo/, Twitter/X, and Snapchat directly when needed
             if TIKTOK_PHOTO_URL_RE.match(url):
                 imgs = await resolve_tiktok_photo_images(url, session=self.http_session, max_images=1)
                 if imgs:
                     return await self._download_to_temp(imgs[0], "image")
+            if TWITTER_URL_RE.match(url):
+                tw_items = await resolve_twitter_media(url, session=self.http_session, max_items=1)
+                if tw_items:
+                    return await self._download_to_temp(tw_items[0][1], tw_items[0][0])
+            if SNAPCHAT_URL_RE.match(url):
+                snap_items = await resolve_snapchat_media(url, session=self.http_session)
+                if snap_items:
+                    return await self._download_to_temp(snap_items[0][1], snap_items[0][0])
             try:
                 return await download_reel_with_ytdlp(url, self.temp_dir)
             except Exception as exc:

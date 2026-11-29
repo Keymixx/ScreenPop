@@ -642,6 +642,22 @@ def normalize_reel_url(url: str) -> str:
     return cleaned
 
 
+def find_ffmpeg_binary() -> str | None:
+    """Locate an ffmpeg executable from PATH or the optional `imageio-ffmpeg` bundle."""
+    system_bin = shutil.which("ffmpeg")
+    if system_bin:
+        return system_bin
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).exists():
+            return exe
+    except Exception:
+        pass
+    return None
+
+
 def _ytdlp_base_opts(allow_merge: bool = False, use_cookies: bool = True) -> dict[str, object]:
     """Build yt-dlp options that exclude HEVC/H.265, prefer lightweight 720p H.264, and fall back to 1080p."""
     # Exclude HEVC/H.265 (e.g. TikTok bytevc1), which stock Fedora FFmpeg and Windows without HEVC extension cannot decode
@@ -650,7 +666,8 @@ def _ytdlp_base_opts(allow_merge: bool = False, use_cookies: bool = True) -> dic
     # falling back to 1080p (1920x1080 / 1080x1920) when no 720p stream is available
     hd720 = "[width<=1280][height<=1280]"
     hd1080 = "[width<=1920][height<=1920]"
-    if allow_merge and shutil.which("ffmpeg"):
+    ffmpeg_bin = find_ffmpeg_binary() if allow_merge else None
+    if allow_merge and ffmpeg_bin:
         fmt = (
             f"bv{hd720}[ext=mp4]{no_hevc}+ba[format_note*=original][ext=m4a]/"
             f"bv{hd720}[ext=mp4]{no_hevc}+ba[ext=m4a]/"
@@ -685,7 +702,8 @@ def _ytdlp_base_opts(allow_merge: bool = False, use_cookies: bool = True) -> dic
         "socket_timeout": 12,
         "max_filesize": MAX_DOWNLOAD_BYTES,
     }
-    if allow_merge and shutil.which("ffmpeg"):
+    if allow_merge and ffmpeg_bin:
+        opts["ffmpeg_location"] = ffmpeg_bin
         opts["merge_output_format"] = "mp4"
     if use_cookies:
         cookies_file = _resolve_ytdlp_cookies_file()
@@ -1017,7 +1035,9 @@ async def resolve_snapchat_media(
 
 
 async def resolve_reel_for_broadcast(
-    url: str, session: aiohttp.ClientSession | None = None
+    url: str,
+    session: aiohttp.ClientSession | None = None,
+    relay: "RelayServer | None" = None,
 ) -> list[tuple[MediaType, str]]:
     """Resolve Instagram, TikTok, Twitter/X, and Snapchat links server-side; fall back to `('reel', url)`."""
     clean_url = normalize_reel_url(url)
@@ -1030,6 +1050,18 @@ async def resolve_reel_for_broadcast(
             img_url = await resolve_instagram_photo_url(clean_url, session=session)
             if img_url:
                 return [("image", img_url)]
+            return [("reel", clean_url)]
+
+        # DASH-only Instagram Reel (including age-restricted Reels): merge video+audio server-side and host briefly
+        if relay is not None and relay.get_public_http_base() and find_ffmpeg_binary():
+            try:
+                merged = await download_reel_with_ytdlp(clean_url, relay.media_dir)
+                hosted_url = relay.host_temp_media(merged)
+                if hosted_url:
+                    log.info("Merged DASH Instagram Reel server-side and hosted at %s", hosted_url)
+                    return [("video", hosted_url)]
+            except Exception as exc:
+                log.warning("Server-side DASH merge failed for %s: %s", clean_url, exc)
         return [("reel", clean_url)]
 
     if TWITTER_URL_RE.match(url):
@@ -1593,6 +1625,47 @@ class RelayServer:
         self._tunnel_proc: asyncio.subprocess.Process | None = None
         self._tunnel_task: asyncio.Task[None] | None = None
         self.public_ws_url: str = ""
+        self._hosted_media: dict[str, Path] = {}
+        self.media_dir = Path(tempfile.mkdtemp(prefix="screenpop-relay-"))
+
+    def get_public_http_base(self) -> str:
+        """Return the public HTTPS/HTTP base URL of this relay server (e.g. Render URL or Cloudflare tunnel)."""
+        for env_key in ("PUBLIC_BASE_URL", "RENDER_EXTERNAL_URL"):
+            val = os.getenv(env_key, "").strip().rstrip("/")
+            if val.startswith(("http://", "https://")):
+                return val
+        if self.public_ws_url:
+            base = self.public_ws_url.replace("wss://", "https://", 1).replace("ws://", "http://", 1)
+            if base.endswith("/ws"):
+                base = base[:-3]
+            return base.rstrip("/")
+        return ""
+
+    def host_temp_media(self, path: Path, ttl: int = 180) -> str | None:
+        """Expose a temporary merged MP4 via `/media/<token>` and auto-delete it after `ttl` seconds."""
+        base = self.get_public_http_base()
+        if not base or not path.exists():
+            return None
+        suffix = path.suffix.lower() or ".mp4"
+        token = f"{secrets.token_urlsafe(16)}{suffix}"
+        self._hosted_media[token] = path
+
+        def _expire() -> None:
+            old = self._hosted_media.pop(token, None)
+            _safe_unlink(old)
+
+        try:
+            asyncio.get_running_loop().call_later(ttl, _expire)
+        except RuntimeError:
+            pass
+        return f"{base}/media/{token}"
+
+    async def _handle_hosted_media(self, request: web.Request) -> web.StreamResponse:
+        token = request.match_info["token"]
+        path = self._hosted_media.get(token)
+        if not path or not path.exists():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path=path, headers={"Content-Type": "video/mp4"})
 
     @property
     def client_count(self) -> int:
@@ -1612,6 +1685,7 @@ class RelayServer:
         app = web.Application()
         app.router.add_get("/", self._handle_health)
         app.router.add_get("/ws", self._handle_ws)
+        app.router.add_get("/media/{token}", self._handle_hosted_media)
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "0.0.0.0", self.config.relay_port)
@@ -1651,6 +1725,10 @@ class RelayServer:
         if self._runner:
             await self._runner.cleanup()
             self._runner = None
+        for p in list(self._hosted_media.values()):
+            _safe_unlink(p)
+        self._hosted_media.clear()
+        shutil.rmtree(self.media_dir, ignore_errors=True)
         self.public_ws_url = ""
 
     async def _handle_health(self, request: web.Request) -> web.Response:
@@ -1937,7 +2015,7 @@ class ShieldMediaBot(discord.Client):
             if media_type == "reel":
                 self._emit_log(f"Résolution du Reel envoyé par {message.author.display_name}...")
                 resolved_items = await resolve_reel_for_broadcast(
-                    url, self.deliverer.http_session
+                    url, self.deliverer.http_session, relay=self.relay
                 )
             else:
                 resolved_items = [(media_type, url)]

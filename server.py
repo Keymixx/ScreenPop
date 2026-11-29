@@ -1,12 +1,17 @@
-"""Point d'entrée léger pour héberger le serveur relais ScreenPop 24h/24 dans le cloud.
+"""Lightweight headless entrypoint for hosting the ScreenPop relay server 24/7 in the cloud.
 
-Compatible Render, Koyeb, Railway, Fly.io, Docker et VPS Linux (aucune dépendance GUI/PySide6).
+Compatible with Render, Koyeb, Railway, Fly.io, Docker, and Linux VPS (no GUI/PySide6 dependencies).
 
-Variables d'environnement requises :
-  - DISCORD_TOKEN      : Token du bot Discord
-  - DISCORD_CHANNEL_ID : ID du salon Discord à écouter
-  - RELAY_PASSWORD     : Mot de passe partagé avec tes amis
-  - PORT               : Port HTTP/WebSocket (fourni automatiquement par Render/Koyeb/Railway, défaut 8766)
+Required environment variables:
+  - DISCORD_TOKEN      : Discord bot token
+  - DISCORD_CHANNEL_ID : Discord text channel ID to monitor
+  - RELAY_PASSWORD     : Shared password for ScreenPop clients
+  - PORT               : HTTP/WebSocket port (provided automatically by cloud platforms, default 8766)
+
+Optional environment variables:
+  - YTDLP_COOKIES_FILE : Path to a Netscape cookies.txt file for restricted Instagram Reels
+  - YTDLP_COOKIES_B64  : Base64-encoded Netscape cookies.txt (convenient for Render env vars)
+  - PUBLIC_BASE_URL    : Public HTTPS URL for temporary DASH MP4 hosting (auto-detected on Render via RENDER_EXTERNAL_URL)
 """
 
 import asyncio
@@ -20,6 +25,7 @@ from bot import (
     RelayServer,
     ShieldMediaBot,
     _resolve_ytdlp_cookies_file,
+    find_ffmpeg_binary,
     load_config_from_env,
 )
 
@@ -31,7 +37,7 @@ log = logging.getLogger("screenpop-cloud")
 
 
 class CloudRelayBot(ShieldMediaBot):
-    """Variante ultra-légère : écoute Discord et diffuse uniquement via WebSocket (pas d'affichage local)."""
+    """Headless Discord listener that fans out media strictly over WebSocket without local rendering."""
 
     def __init__(self, config: BotConfig, relay: RelayServer) -> None:
         super().__init__(config=config)
@@ -90,6 +96,12 @@ async def run_server() -> None:
         log.info("Cookies yt-dlp actifs côté serveur (%s)", cookies_path)
     else:
         log.info("Aucun cookie yt-dlp configuré (Reels publics uniquement)")
+    ffmpeg_bin = find_ffmpeg_binary()
+    log.info(
+        "Fusion DASH côté serveur : %s (base publique : %s)",
+        "active" if ffmpeg_bin else "indisponible",
+        relay.get_public_http_base() or "non définie",
+    )
     log.info("Serveur cloud ScreenPop prêt sur le port %d (endpoint /ws)", config.relay_port)
 
     bot = CloudRelayBot(config=config, relay=relay)

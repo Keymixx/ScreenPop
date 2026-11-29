@@ -62,6 +62,7 @@ Télécharge **Python 3.11 ou 3.12** sur [python.org/downloads](https://www.pyth
 | **Fermer une vidéo trop longue** | Clique sur **`✕`** en haut à droite de la vidéo, clique sur la vidéo, appuie sur **`Échap`** ou clique sur **`⏹ Fermer l'overlay`**. |
 | **Tester sans attendre Discord** | Clique sur **`🧪 Tester Photo`** ou **`🎬 Tester Vidéo`**. |
 | **Voir qui a ScreenPop allumé** | Regarde la barre **`👥 En ligne`** dans ScreenPop, le statut du bot Discord, ou tape **`!qui`** dans le salon. |
+| **Mettre à jour ScreenPop** | Clique sur **`🔄`** en haut (ou sur la bannière **`⬇ Mettre à jour & redémarrer`**) — tes réglages `.env` sont conservés ! |
 
 ---
 

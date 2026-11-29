@@ -30,6 +30,7 @@ from bot import (
     parse_invite_string,
     save_ui_settings_to_env,
 )
+from updater import UpdateInfo, apply_update, check_for_updates
 
 OVERLAY_SCRIPT = PROJECT_DIR / "pc_overlay.py"
 DEFAULT_TEST_IMAGE = "https://picsum.photos/640/360"
@@ -186,6 +187,8 @@ class AppSignals(QtCore.QObject):
     pc_display_signal = QtCore.Signal(object, bool)
     calibration_signal = QtCore.Signal(dict)
     presence_signal = QtCore.Signal(list)
+    update_check_signal = QtCore.Signal(object, bool)
+    update_done_signal = QtCore.Signal(bool, str)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -202,6 +205,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.signals.pc_display_signal.connect(self._handle_pc_display)
         self.signals.calibration_signal.connect(self._apply_calibration)
         self.signals.presence_signal.connect(self._update_presence_ui)
+        self.signals.update_check_signal.connect(self._on_update_check_result)
+        self.signals.update_done_signal.connect(self._on_update_finished)
 
         self._overlay_proc: subprocess.Popen[bytes] | None = None
         self._calib_proc: subprocess.Popen[str] | None = None
@@ -209,6 +214,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._running = False
+        self._updating = False
         self._test_temp_dir = Path(tempfile.mkdtemp(prefix="screenpop-ui-"))
 
         self._build_ui()
@@ -222,6 +228,9 @@ class MainWindow(QtWidgets.QMainWindow):
         min_h = max(650, min_hint.height())
         self.setMinimumSize(min_w, min_h)
         self.resize(max(720, min_w), max(690, min_h))
+
+        # Vérifie silencieusement s'il existe une mise à jour sur GitHub après le démarrage
+        QtCore.QTimer.singleShot(1500, lambda: self._check_updates(manual=False))
 
     def _build_ui(self) -> None:
         root = QtWidgets.QWidget()
@@ -250,6 +259,12 @@ class MainWindow(QtWidgets.QMainWindow):
         title_col.addWidget(app_title)
         title_col.addWidget(self.status_label)
 
+        self.check_update_btn = QtWidgets.QPushButton("🔄")
+        self.check_update_btn.setToolTip("Vérifier les mises à jour sur GitHub")
+        self.check_update_btn.setFixedSize(40, 40)
+        self.check_update_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.check_update_btn.clicked.connect(lambda: self._check_updates(manual=True))
+
         self.power_btn = QtWidgets.QPushButton("▶  Se connecter")
         self.power_btn.setObjectName("PowerButton")
         self.power_btn.setProperty("running", "false")
@@ -257,8 +272,38 @@ class MainWindow(QtWidgets.QMainWindow):
         self.power_btn.clicked.connect(self._toggle_connection)
 
         power_layout.addLayout(title_col, stretch=1)
+        power_layout.addWidget(self.check_update_btn)
         power_layout.addWidget(self.power_btn)
         main_layout.addWidget(power_card)
+
+        # --- Bannière de mise à jour (cachée par défaut) ---
+        self.update_banner = QtWidgets.QFrame()
+        self.update_banner.setStyleSheet(
+            "QFrame { background-color: rgba(88, 101, 242, 42); "
+            "border: 1px solid rgba(88, 101, 242, 160); border-radius: 10px; }"
+        )
+        self.update_banner.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        upd_layout = QtWidgets.QHBoxLayout(self.update_banner)
+        upd_layout.setContentsMargins(12, 8, 12, 8)
+        upd_layout.setSpacing(10)
+
+        self.update_label = QtWidgets.QLabel("✨ Une mise à jour de ScreenPop est disponible !")
+        self.update_label.setStyleSheet(
+            "color: #ffffff; font-size: 12.5px; font-weight: 600; background: transparent; border: none;"
+        )
+        self.update_now_btn = QtWidgets.QPushButton("⬇ Mettre à jour & redémarrer")
+        self.update_now_btn.setStyleSheet(
+            "background-color: #5865f2; color: #ffffff; padding: 6px 12px;"
+        )
+        self.update_now_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.update_now_btn.clicked.connect(self._start_update)
+
+        upd_layout.addWidget(self.update_label, stretch=1)
+        upd_layout.addWidget(self.update_now_btn)
+        self.update_banner.hide()
+        main_layout.addWidget(self.update_banner)
 
         # --- Connexion au serveur (simple et clair) ---
         server_card = QtWidgets.QFrame()
@@ -893,6 +938,97 @@ class MainWindow(QtWidgets.QMainWindow):
             self._append_log(f"Impossible d'ouvrir l'overlay PC : {exc}")
             if payload.done_callback is not None:
                 payload.done_callback()
+
+    def _check_updates(self, manual: bool = False) -> None:
+        if self._updating:
+            return
+        if manual:
+            self.check_update_btn.setEnabled(False)
+            self._append_log("Vérification des mises à jour sur GitHub...")
+
+        def _worker() -> None:
+            try:
+                info = check_for_updates()
+                self.signals.update_check_signal.emit(info, manual)
+            except Exception as exc:
+                self.signals.update_check_signal.emit(exc, manual)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_check_result(self, result: object, manual: bool) -> None:
+        self.check_update_btn.setEnabled(True)
+        if isinstance(result, Exception):
+            if manual:
+                self._append_log(f"Impossible de vérifier les mises à jour : {result}")
+            return
+        if not isinstance(result, UpdateInfo):
+            return
+
+        if result.available:
+            msg = result.commit_message
+            if len(msg) > 48:
+                msg = msg[:47] + "…"
+            summary = f"✨ Mise à jour disponible ({result.remote_sha[:7]})"
+            if msg:
+                summary += f" : « {msg} »"
+            self.update_label.setText(summary)
+            self.update_banner.show()
+            if manual:
+                self._append_log(summary)
+        else:
+            self.update_banner.hide()
+            if manual:
+                self._append_log(f"ScreenPop est déjà à jour ({result.remote_sha[:7]}).")
+
+    def _start_update(self) -> None:
+        if self._updating:
+            return
+        self._updating = True
+        self.update_now_btn.setEnabled(False)
+        self.check_update_btn.setEnabled(False)
+        self.update_now_btn.setText("⏳ Mise à jour en cours...")
+        self._append_log("Démarrage de la mise à jour de ScreenPop...")
+
+        def _worker() -> None:
+            try:
+                sha = apply_update(log_cb=lambda m: self.signals.log_signal.emit(m))
+                self.signals.update_done_signal.emit(True, sha)
+            except Exception as exc:
+                self.signals.update_done_signal.emit(False, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_update_finished(self, ok: bool, detail: str) -> None:
+        self._updating = False
+        if not ok:
+            self.update_now_btn.setEnabled(True)
+            self.check_update_btn.setEnabled(True)
+            self.update_now_btn.setText("⬇ Mettre à jour & redémarrer")
+            self._append_log(f"Erreur de mise à jour : {detail}")
+            return
+
+        self._append_log("Mise à jour terminée ! Redémarrage de ScreenPop...")
+        self._stop_overlay_process()
+        self._stop_calib_process()
+        if self._client and self._loop and self._loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(self._client.stop(), self._loop)
+            try:
+                fut.result(timeout=2)
+            except Exception:
+                pass
+
+        try:
+            subprocess.Popen(
+                [sys.executable, str(PROJECT_DIR / "gui.py")],
+                cwd=str(PROJECT_DIR),
+                **self._subprocess_kwargs(),
+            )
+        except Exception as exc:
+            self._append_log(f"Redémarrage automatique impossible ({exc}) — relance ScreenPop manuellement.")
+            self.update_now_btn.setText("✓ Mis à jour (relance l'appli)")
+            return
+
+        QtWidgets.QApplication.quit()
 
     def _toggle_connection(self) -> None:
         if self._running:

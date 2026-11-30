@@ -1,7 +1,7 @@
-"""Vérification et mise à jour en 1 clic de ScreenPop depuis GitHub.
+"""One-click GitHub update checker and self-updater for ScreenPop.
 
-Fonctionne aussi bien pour les installations via `git clone` que via `Download ZIP`
-(sans Git installé, sur Windows, Linux et macOS), tout en préservant `.env` et `.venv/`.
+Supports both `git clone` installations (`git pull --ff-only`) and GitHub ZIP downloads
+(without Git installed, across Windows, Linux, and macOS) while preserving `.env` and `.venv/`.
 """
 
 from dataclasses import dataclass
@@ -16,13 +16,13 @@ import tempfile
 import urllib.request
 import zipfile
 
-from bot import PROJECT_DIR
+from screenpop.bot import PROJECT_DIR
 
 GITHUB_REPO = os.getenv("SCREENPOP_REPO", "Keymixx/ScreenPop").strip() or "Keymixx/ScreenPop"
 GITHUB_BRANCH = os.getenv("SCREENPOP_BRANCH", "main").strip() or "main"
 VERSION_FILE = PROJECT_DIR / ".screenpop_version"
 
-# Fichiers/dossiers locaux à ne JAMAIS écraser pendant une mise à jour ZIP
+# Local files and directories that must NEVER be overwritten during a ZIP update
 PROTECTED_NAMES = {
     ".env",
     ".venv",
@@ -34,7 +34,16 @@ PROTECTED_NAMES = {
     ".screenpop_version",
 }
 
-EXECUTABLE_SCRIPTS = {"start.sh", "start_bot.sh", "install.sh"}
+# Legacy root files removed after restructuring into the `screenpop/` package
+LEGACY_ROOT_FILES = {
+    "bot.py",
+    "pc_overlay.py",
+    "updater.py",
+    "test_shield.py",
+    "start_bot.sh",
+}
+
+EXECUTABLE_SCRIPTS = {"start.sh", "install.sh"}
 
 
 @dataclass
@@ -53,7 +62,7 @@ def _no_window_kwargs() -> dict[str, object]:
 
 
 def get_local_sha() -> str:
-    """Retourne le SHA local (depuis git si présent, sinon depuis .screenpop_version)."""
+    """Return the local commit SHA (from Git when available, otherwise from `.screenpop_version`)."""
     if (PROJECT_DIR / ".git").exists() and shutil.which("git"):
         try:
             res = subprocess.run(
@@ -77,7 +86,7 @@ def get_local_sha() -> str:
 
 
 def fetch_latest_commit() -> tuple[str, str, str]:
-    """Interroge l'API publique GitHub et renvoie (sha, message_ligne_1, date)."""
+    """Query the public GitHub API and return `(sha, first_line_message, commit_date)`."""
     api_url = f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}"
     req = urllib.request.Request(
         api_url,
@@ -94,12 +103,12 @@ def fetch_latest_commit() -> tuple[str, str, str]:
     msg = str(commit.get("message", "")).splitlines()[0].strip() if commit.get("message") else ""
     date = str((commit.get("committer") or {}).get("date", ""))[:10]
     if not sha:
-        raise RuntimeError("Réponse GitHub invalide (SHA introuvable).")
+        raise RuntimeError("Invalid GitHub API response (missing commit SHA).")
     return sha, msg, date
 
 
 def check_for_updates() -> UpdateInfo:
-    """Compare la version locale avec le dernier commit sur GitHub."""
+    """Compare the local revision against the latest commit on GitHub."""
     remote_sha, msg, date = fetch_latest_commit()
     local_sha = get_local_sha()
     available = (not local_sha) or (local_sha != remote_sha)
@@ -140,7 +149,7 @@ def _update_via_zip(remote_sha: str) -> None:
 
         roots = [p for p in extract_dir.iterdir() if p.is_dir()]
         if not roots:
-            raise RuntimeError("Archive GitHub vide.")
+            raise RuntimeError("Empty GitHub archive.")
         src_root = roots[0]
 
         for item in src_root.iterdir():
@@ -159,6 +168,15 @@ def _update_via_zip(remote_sha: str) -> None:
                     except OSError:
                         pass
 
+        # Clean up obsolete root files from older flat layouts
+        for old_name in LEGACY_ROOT_FILES:
+            old_path = PROJECT_DIR / old_name
+            if old_path.is_file() and not (src_root / old_name).exists():
+                try:
+                    old_path.unlink()
+                except OSError:
+                    pass
+
         if remote_sha:
             VERSION_FILE.write_text(remote_sha + "\n", encoding="utf-8")
     finally:
@@ -166,7 +184,7 @@ def _update_via_zip(remote_sha: str) -> None:
 
 
 def _sync_dependencies() -> None:
-    """Installe les éventuelles nouvelles dépendances Python (ex. yt-dlp) sans casser PySide6 système."""
+    """Install any newly added Python dependencies (e.g. yt-dlp) without overwriting system PySide6."""
     req_file = PROJECT_DIR / "requirements.txt"
     if not req_file.exists():
         return
@@ -179,7 +197,6 @@ def _sync_dependencies() -> None:
     if not lines:
         return
 
-    # Si PySide6 est déjà présent (ex. paquet système Fedora/Arch), on évite de le re-télécharger
     has_pyside = False
     try:
         import PySide6  # noqa: F401
@@ -192,7 +209,6 @@ def _sync_dependencies() -> None:
     if not packages:
         return
 
-    # Utilise python.exe (et pas pythonw.exe sous Windows) pour que pip s'exécute proprement
     py_exe = Path(sys.executable)
     if sys.platform == "win32" and py_exe.name.lower() == "pythonw.exe":
         alt = py_exe.with_name("python.exe")
@@ -208,40 +224,40 @@ def _sync_dependencies() -> None:
     )
     if res.returncode != 0:
         err = (res.stderr or res.stdout or "").strip()[-250:]
-        raise RuntimeError(f"pip install a échoué : {err}")
+        raise RuntimeError(f"pip install failed: {err}")
 
 
 def apply_update(log_cb=None) -> str:
-    """Télécharge la dernière version depuis GitHub, met à jour les dépendances et renvoie le SHA."""
+    """Download the latest version from GitHub, synchronize Python dependencies, and return the installed SHA."""
+
     def emit(msg: str) -> None:
         if log_cb:
             log_cb(msg)
 
-    emit("Récupération de la dernière version sur GitHub...")
+    emit("Fetching latest version from GitHub...")
     remote_sha, commit_msg, _ = fetch_latest_commit()
 
     req_path = PROJECT_DIR / "requirements.txt"
     old_req = req_path.read_text(encoding="utf-8") if req_path.exists() else ""
 
     if _update_via_git():
-        emit(f"Fichiers mis à jour via Git ({remote_sha[:7]}).")
+        emit(f"Files updated via Git ({remote_sha[:7]}).")
     else:
-        emit("Téléchargement de l'archive GitHub...")
+        emit("Downloading GitHub archive...")
         _update_via_zip(remote_sha)
-        emit(f"Fichiers mis à jour ({remote_sha[:7]}).")
+        emit(f"Files updated ({remote_sha[:7]}).")
 
     new_req = req_path.read_text(encoding="utf-8") if req_path.exists() else ""
     if new_req != old_req or not (PROJECT_DIR / ".venv").exists():
-        emit("Mise à jour des dépendances Python...")
+        emit("Updating Python dependencies...")
         _sync_dependencies()
     else:
-        # Vérifie aussi si une dépendance clé manque déjà (ex. yt-dlp ajouté récemment)
         try:
             import yt_dlp  # noqa: F401
         except ImportError:
-            emit("Installation des nouvelles dépendances Python...")
+            emit("Installing new Python dependencies...")
             _sync_dependencies()
 
     if commit_msg:
-        emit(f"Version installée : {remote_sha[:7]} — « {commit_msg} »")
+        emit(f"Installed version: {remote_sha[:7]} — \"{commit_msg}\"")
     return remote_sha

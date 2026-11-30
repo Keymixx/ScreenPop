@@ -1,8 +1,8 @@
 """Standalone PC overlay subprocess with frosted-glass framing and visual calibration.
 
 Modes:
-  1. Display:     pc_overlay.py --type image|gif|gifv|video --file ... --width 380 --height 300 [--x X --y Y]
-  2. Calibration: pc_overlay.py --calibrate --width 380 --height 300 [--x X --y Y] --corner bottom_end
+  1. Display:     python screenpop/overlay.py --type image|gif|gifv|video --file ... --width 380 --height 300 [--x X --y Y]
+  2. Calibration: python screenpop/overlay.py --calibrate --width 380 --height 300 [--x X --y Y] --corner bottom_end
 """
 
 import sys
@@ -29,7 +29,7 @@ HEADER_H = 22
 HEADER_GAP = 4
 VIDEO_MAX_FPS = 30
 VIDEO_FRAME_INTERVAL = 1.0 / VIDEO_MAX_FPS
-LOGO_PATH = Path(__file__).resolve().parent / "assets" / "logo.png"
+LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "logo.png"
 
 
 def get_target_screen_geometry(
@@ -586,7 +586,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
 
         close_btn = QtWidgets.QPushButton("✕", self._card)
         close_btn.setFixedSize(22, 22)
-        close_btn.setToolTip("Fermer")
+        close_btn.setToolTip("Close")
         close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         close_btn.setStyleSheet(
             """
@@ -691,7 +691,7 @@ class PcOverlayWindow(QtWidgets.QWidget):
             self._media_widget.set_pixmap(QtGui.QPixmap.fromImage(scaled))
         else:
             self._fit_window_to_media(260, 140)
-            self._media_widget.set_fallback_text("Impossible de charger l'image")
+            self._media_widget.set_fallback_text("Unable to load image")
 
     def _setup_gif(self, file_path: Path) -> None:
         movie = QtGui.QMovie(str(file_path))
@@ -875,7 +875,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         super().__init__(None, flags)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._result_file = result_file
-        self.setWindowTitle("Calibration ScreenPop")
+        self.setWindowTitle("ScreenPop Calibration")
         self.setMinimumSize(MIN_W, MIN_H)
         self.setMaximumSize(MAX_W, MAX_H)
         self.setMouseTracking(True)
@@ -949,7 +949,7 @@ class CalibrationWindow(QtWidgets.QWidget):
         layout.setContentsMargins(8, 6, 8, 8)
         layout.setSpacing(6)
 
-        title = QtWidgets.QLabel("Pseudo (zone max)", card)
+        title = QtWidgets.QLabel("Username (max area)", card)
         title.setObjectName("CalibTitle")
         title.setAlignment(QtCore.Qt.AlignmentFlag.AlignHCenter)
         add_soft_text_shadow(title)
@@ -968,8 +968,8 @@ class CalibrationWindow(QtWidgets.QWidget):
         add_soft_text_shadow(self._info_label)
 
         self._hint_label = QtWidgets.QLabel(
-            "Glisse pour déplacer • Tire les bords / le coin ◢ pour redimensionner\n"
-            "L'overlay s'ajustera exactement aux proportions de chaque photo/vidéo"
+            "Drag to move • Pull edges / corner ◢ to resize\n"
+            "The overlay will shrink-wrap to each photo or video aspect ratio"
         )
         self._hint_label.setObjectName("CalibHint")
         self._hint_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -986,17 +986,17 @@ class CalibrationWindow(QtWidgets.QWidget):
 
         save_btn = QtWidgets.QPushButton("✓ OK")
         save_btn.setObjectName("SaveBtn")
-        save_btn.setToolTip("Enregistrer cette taille et position")
+        save_btn.setToolTip("Save this size and position")
         save_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         save_btn.clicked.connect(self._save)
 
-        auto_btn = QtWidgets.QPushButton("↺ Coin")
-        auto_btn.setToolTip("Garder la taille et revenir au coin automatique")
+        auto_btn = QtWidgets.QPushButton("↺ Corner")
+        auto_btn.setToolTip("Keep size and snap back to automatic corner")
         auto_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         auto_btn.clicked.connect(self._reset_pos)
 
         cancel_btn = QtWidgets.QPushButton("✕")
-        cancel_btn.setToolTip("Annuler")
+        cancel_btn.setToolTip("Cancel")
         cancel_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         cancel_btn.clicked.connect(self._cancel)
 
@@ -1036,7 +1036,7 @@ class CalibrationWindow(QtWidgets.QWidget):
             self._info_label.setText(f"{self.width()}×{self.height()} px\n({self.x()}, {self.y()})")
         else:
             self._info_label.setText(
-                f"Zone max : {self.width()} × {self.height()} px   •   Position : ({self.x()}, {self.y()})"
+                f"Max area: {self.width()} × {self.height()} px   •   Position: ({self.x()}, {self.y()})"
             )
 
     def _hit_test(self, pos: QtCore.QPoint) -> str:

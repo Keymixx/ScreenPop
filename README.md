@@ -35,7 +35,7 @@ ScreenPop is heavily inspired by **Cacabox's LiveChat**, built with the same spi
 - **Frosted-Glass Desktop Overlay** — Translucent, borderless glass card rendered in an isolated process that automatically shrink-wraps to each media item's aspect ratio without stealing window focus.
 - **Optimized for Low-End PCs & Small Screens** — 30 fps frame throttling, cached frosted-glass backdrop, zero-FBO text rendering, 720p H.264 preference, scrollable responsive GUI, `160×120` px minimum overlay size, and automatic screen-bound clamping.
 - **Smart Duration & Live Controls** — Photos and GIFs stay up for a configurable duration *(default `5s`)*, while videos play their full natural length and dismiss automatically. Adjust volume live via the GUI slider or mouse wheel, or dismiss anytime (`✕`, click, `Esc`, or the GUI button).
-- **Live Presence Tracking** — See who currently has ScreenPop open inside the app (`👥 En ligne`), in the Discord bot's live status, or via `!who` / `!qui` in the Discord channel.
+- **Live Presence Tracking** — See who currently has ScreenPop open inside the app (`👥 Online`), in the Discord bot's live status, or via `!who` / `!qui` in the Discord channel.
 - **One-Click Built-In Updater** — Checks GitHub for new commits and updates both `git clone` and ZIP installs in one click while preserving `.env` and `.venv/`.
 - **Linux Wayland & Hyprland Ready** — Automatically routes overlays through XWayland (`xcb`) for accurate calibrated coordinates and pins overlays across active workspaces on Hyprland via `hyprctl`.
 - **Optional Android TV / NVIDIA Shield Output** — Broadcast simultaneously to your TV via [TvOverlay](https://play.google.com/store/apps/details?id=com.tabdeveloper.tvoverlay).
@@ -93,9 +93,9 @@ Download via **`Code -> Download ZIP`** *(or `git clone https://github.com/Keymi
 ### 3. Connect in 10 Seconds
 
 1. Open **ScreenPop**.
-2. Paste your host's invite link into **Serveur** *(e.g. `screenpop://your-app.onrender.com/ws#password` — URL and password auto-fill)*.
-3. Enter your display name in **Mon pseudo**.
-4. Click **`▶ Se connecter`**. Once the status dot turns green, minimize the window and enjoy.
+2. Paste your host's invite link into **Server** *(e.g. `screenpop://your-app.onrender.com/ws#password` — URL and password auto-fill)*.
+3. Enter your name in **Display name**.
+4. Click **`▶ Connect`**. Once the status dot turns green, minimize the window and enjoy.
 
 ---
 
@@ -103,12 +103,38 @@ Download via **`Code -> Download ZIP`** *(or `git clone https://github.com/Keymi
 
 | Action | How To |
 | :--- | :--- |
-| **Calibrate size & position** | Click **`📐 Calibrer taille & position`**, drag/resize the glass frame *(arrow keys + `Shift` to nudge)*, then press **`✓ OK`** or `Enter`. |
-| **Adjust video volume live** | Use the **`🔊 Son`** slider in ScreenPop or scroll the **mouse wheel** directly over a playing video. |
-| **Dismiss an active overlay** | Click **`✕`** on the overlay, click anywhere on the card, press **`Esc`**, or click **`⏹ Fermer`** in the app. |
-| **Test without Discord** | Click **`🧪 Photo`** or **`🎬 Vidéo`**. |
-| **Check who is online** | View **`👥 En ligne`** in the app, check the Discord bot status, or type **`!who`** / **`!qui`** in the channel. |
-| **Update ScreenPop** | Click **`🔄`** in the header *(or click **`⬇ Mettre à jour`** when the update banner appears)*. |
+| **Calibrate size & position** | Click **`📐 Calibrate Size & Position`**, drag/resize the glass frame *(arrow keys + `Shift` to nudge)*, then press **`✓ OK`** or `Enter`. |
+| **Adjust video volume live** | Use the **`🔊 Sound`** slider in ScreenPop or scroll the **mouse wheel** directly over a playing video. |
+| **Dismiss an active overlay** | Click **`✕`** on the overlay, click anywhere on the card, press **`Esc`**, or click **`⏹ Dismiss`** in the app. |
+| **Test without Discord** | Click **`🧪 Test Photo`** or **`🎬 Test Video`**. |
+| **Check who is online** | View **`👥 Online`** in the app, check the Discord bot status, or type **`!who`** in the channel. |
+| **Update ScreenPop** | Click **`🔄`** in the header *(or click **`⬇ Update`** when the update banner appears)*. |
+
+---
+
+## Project Structure
+
+```text
+ScreenPop/
+├── assets/                   # App icons (logo.png, logo.ico)
+├── screenpop/                # Core Python package
+│   ├── __init__.py
+│   ├── bot.py                # Discord listener, WebSocket relay & media extractors
+│   ├── gui.py                # PySide6 responsive desktop client
+│   ├── overlay.py            # Frosted-glass overlay subprocess & visual calibration
+│   ├── server.py             # Headless 24/7 cloud relay server
+│   └── updater.py            # One-click GitHub self-updater
+├── scripts/
+│   └── test_shield.py        # Android TV / NVIDIA Shield connectivity tester
+├── gui.py                    # Desktop launcher entrypoint
+├── server.py                 # Cloud relay launcher entrypoint (Render / Docker)
+├── install.sh / start.sh     # Linux & macOS installer / launcher
+├── install.bat / ScreenPop.bat  # Windows installer / launcher
+├── requirements.txt          # Desktop client dependencies
+├── requirements-server.txt   # Headless server dependencies
+├── Dockerfile & render.yaml  # Container & Render.com deployment configs
+└── README.md / README.fr.md  # English & French documentation
+```
 
 ---
 

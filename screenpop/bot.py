@@ -43,12 +43,12 @@ VALID_CORNERS = {"top_start", "top_end", "bottom_start", "bottom_end"}
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB client safety limit
 MAX_PARALLEL_DOWNLOADS = 2  # Gentle prefetch concurrency for low-end PCs
 SHIELD_TIMEOUT = aiohttp.ClientTimeout(total=10, sock_connect=3)
-SHIELD_RETRY_DELAY = 60.0  # Pause des envois TV après une TV injoignable (secondes)
-DISPLAY_GAP_SECONDS = 0.4  # Petit temps mort entre deux médias affichés
+SHIELD_RETRY_DELAY = 60.0  # Pause TV sends after an unreachable TV (seconds)
+DISPLAY_GAP_SECONDS = 0.4  # Brief gap between consecutive displayed media items
 
 MediaType = Literal["image", "gif", "gifv", "video", "reel"]
 
-PROJECT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_DIR / ".env"
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
@@ -307,7 +307,7 @@ class PcDisplayPayload:
     file_path: Path
     author: str
     caption: str
-    duration: int  # 0 = jouer toute la durée naturelle de la vidéo
+    duration: int  # 0 = play full natural video duration
     corner: str
     play_sound: bool
     volume: int = 80
@@ -324,7 +324,7 @@ def _url_has_extension(url: str, extensions: tuple[str, ...]) -> bool:
 
 
 def _animated_proxy_url(url: str) -> str:
-    """Le proxy média Discord aplatit les WebP en image fixe sans `animated=true`."""
+    """Ensure Discord's media proxy preserves animated WebP/GIF frames via `animated=true`."""
     parsed = urlparse(url)
     if parsed.netloc.lower() != "media.discordapp.net" or not parsed.path.lower().endswith(".webp"):
         return url
@@ -791,7 +791,7 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
         import yt_dlp
     except ImportError as exc:
         raise RuntimeError(
-            "yt-dlp n'est pas installé (relance install.bat / ./install.sh ou pip install yt-dlp)."
+            "yt-dlp is not installed (re-run install.bat / ./install.sh or pip install yt-dlp)."
         ) from exc
 
     clean_url = normalize_reel_url(url)
@@ -804,7 +804,7 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(clean_url, download=True)
             if not info:
-                raise RuntimeError("Impossible d'extraire la vidéo.")
+                raise RuntimeError("Unable to extract video.")
             if "entries" in info and info["entries"]:
                 info = info["entries"][0]
             filename = ydl.prepare_filename(info)
@@ -814,7 +814,7 @@ async def download_reel_with_ytdlp(url: str, dest_dir: Path) -> Path:
         matches = sorted(dest_dir.glob(f"reel-{token}.*"))
         if matches:
             return matches[0]
-        raise RuntimeError("Fichier vidéo introuvable après téléchargement yt-dlp.")
+        raise RuntimeError("Video file not found after yt-dlp download.")
 
     try:
         return await asyncio.to_thread(_run, True)
@@ -1167,7 +1167,7 @@ class LocalMediaDeliverer:
                 await self._start_local_media_server()
             except OSError as exc:
                 self._emit_log(
-                    f"Serveur local GIF (port {self.config.local_media_port}) indisponible : {exc}",
+                    f"Local GIF media server (port {self.config.local_media_port}) unavailable: {exc}",
                     logging.WARNING,
                 )
         self.worker_task = asyncio.create_task(self._queue_worker())
@@ -1230,13 +1230,13 @@ class LocalMediaDeliverer:
             self._shield_paused_until = asyncio.get_running_loop().time() + SHIELD_RETRY_DELAY
             reason = str(exc) or exc.__class__.__name__
             self._emit_log(
-                f"TV / Shield injoignable ({self.config.shield_ip}:{self.config.shield_port} — {reason}). "
-                f"Envoi TV mis en pause {int(SHIELD_RETRY_DELAY)}s. "
-                "Désactive « Android TV / Shield » si tu ne l'utilises pas sur ce PC.",
+                f"TV / Shield unreachable ({self.config.shield_ip}:{self.config.shield_port} — {reason}). "
+                f"Pausing TV sends for {int(SHIELD_RETRY_DELAY)}s. "
+                "Disable \"Android TV / Shield\" if you don't use it on this PC.",
                 logging.WARNING,
             )
         else:
-            self._emit_log(f"Erreur envoi TV : {exc}", logging.ERROR)
+            self._emit_log(f"TV send error: {exc}", logging.ERROR)
 
     async def _start_local_media_server(self) -> None:
         app = web.Application()
@@ -1256,7 +1256,7 @@ class LocalMediaDeliverer:
     async def _download_to_temp(self, url: str, media_type: MediaType) -> Path:
         assert self.http_session is not None
         if not url.lower().startswith(("http://", "https://")):
-            raise ValueError("URL média refusée (seuls http/https sont autorisés).")
+            raise ValueError("Media URL rejected (only http/https URLs are allowed).")
 
         if media_type == "reel":
             # Handle TikTok /photo/, Twitter/X, and Snapchat directly when needed
@@ -1293,7 +1293,7 @@ class LocalMediaDeliverer:
             resp.raise_for_status()
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if media_type in ("video", "gifv") and "text/html" in ctype:
-                raise ValueError("Le lien a renvoyé une page HTML au lieu d'une vidéo.")
+                raise ValueError("The link returned an HTML page instead of a video.")
             ext = _guess_extension(url, media_type, ctype)
             path = self.temp_dir / f"dl-{uuid.uuid4().hex}{ext}"
             total = 0
@@ -1301,7 +1301,7 @@ class LocalMediaDeliverer:
             async for chunk in resp.content.iter_chunked(65536):
                 total += len(chunk)
                 if total > MAX_DOWNLOAD_BYTES:
-                    raise ValueError("Fichier trop volumineux (> 50 Mo).")
+                    raise ValueError("File is too large (> 50 MB).")
                 chunks.append(chunk)
             path.write_bytes(b"".join(chunks))
             return path
@@ -1368,7 +1368,7 @@ class LocalMediaDeliverer:
             _, stderr = await proc.communicate()
             if proc.returncode != 0 or not dst.exists():
                 err = stderr.decode("utf-8", errors="ignore").strip()[-300:]
-                raise RuntimeError(f"Échec conversion GIF -> MP4 : {err}")
+                raise RuntimeError(f"GIF -> MP4 conversion failed: {err}")
 
         try:
             if _is_webp_file(gif_path):
@@ -1400,7 +1400,7 @@ class LocalMediaDeliverer:
     ) -> tuple[str, str | None, Path | None]:
         assert self.http_session is not None
         if not self.config.shield_ip:
-            raise RuntimeError("SHIELD_IP n'est pas configurée.")
+            raise RuntimeError("SHIELD_IP is not configured.")
 
         hosted_key: str | None = None
         hosted_path: Path | None = None
@@ -1424,7 +1424,7 @@ class LocalMediaDeliverer:
                 payload_media_value = f"http://{lan_ip}:{self.config.local_media_port}/media/{mp4_filename}"
                 sent_as = "reel->mp4"
             else:
-                raise RuntimeError("Impossible d'envoyer le Reel vers la TV (serveur local indisponible).")
+                raise RuntimeError("Cannot send Reel to TV (local media server unavailable).")
         elif job.media_type == "gif" and self.ffmpeg_encoder and self.web_runner:
             try:
                 local_url, hosted_key, hosted_path = await self._convert_gif_to_hosted_mp4(
@@ -1434,7 +1434,7 @@ class LocalMediaDeliverer:
                 payload_media_value = local_url
                 sent_as = "gif->mp4"
             except Exception as exc:
-                self._emit_log(f"Conversion GIF -> MP4 échouée ({exc}), envoi en image.", logging.WARNING)
+                self._emit_log(f"GIF -> MP4 conversion failed ({exc}), falling back to static image.", logging.WARNING)
                 payload_media_key = "image"
                 payload_media_value = await self._prepare_image_field(job.media_url, downloaded_path)
                 sent_as = "image"
@@ -1506,10 +1506,10 @@ class LocalMediaDeliverer:
                             probed_duration = await probe_video_duration(pc_file)
                     except Exception as exc:
                         if use_pc:
-                            self._emit_log(f"Erreur téléchargement média : {exc}", logging.ERROR)
+                            self._emit_log(f"Media download error: {exc}", logging.ERROR)
 
                 if is_real_video:
-                    pc_duration = 0  # 0 = fin naturelle de la vidéo sur le PC
+                    pc_duration = 0  # 0 = play full natural duration on PC
                     tv_duration = probed_duration or max(15, self.config.video_display_seconds)
                 else:
                     pc_duration = self.config.display_seconds
@@ -1555,12 +1555,12 @@ class LocalMediaDeliverer:
                         shown_at = loop.time()
                         dur_txt = (
                             f"{probed_duration}s" if (is_real_video and probed_duration)
-                            else "durée vidéo" if is_real_video
+                            else "video duration" if is_real_video
                             else f"{pc_duration}s"
                         )
-                        self._emit_log(f"Affiché sur le PC ({job.media_type}, {dur_txt})", logging.INFO)
+                        self._emit_log(f"Displayed on PC ({job.media_type}, {dur_txt})", logging.INFO)
                     except Exception as exc:
-                        self._emit_log(f"Erreur affichage PC : {exc}", logging.ERROR)
+                        self._emit_log(f"PC display error: {exc}", logging.ERROR)
 
                 if shield_task is not None:
                     try:
@@ -1568,7 +1568,7 @@ class LocalMediaDeliverer:
                         shield_ok = True
                         if shown_at is None:
                             shown_at = loop.time()
-                        self._emit_log(f"Envoyé sur la TV ({sent_as}, {tv_duration}s)", logging.INFO)
+                        self._emit_log(f"Sent to TV ({sent_as}, {tv_duration}s)", logging.INFO)
                     except Exception as exc:
                         self._handle_shield_error(exc)
 
@@ -1693,7 +1693,7 @@ class RelayServer:
 
         lan_ip = detect_lan_ip()
         local_ws = f"ws://{lan_ip}:{self.config.relay_port}/ws"
-        self._emit_log(f"Serveur relais actif sur {local_ws}", logging.INFO)
+        self._emit_log(f"Relay server listening on {local_ws}", logging.INFO)
         if self._on_tunnel_url:
             self._on_tunnel_url(local_ws)
 
@@ -1732,7 +1732,7 @@ class RelayServer:
         self.public_ws_url = ""
 
     async def _handle_health(self, request: web.Request) -> web.Response:
-        return web.Response(text=f"ScreenPop Relay OK ({len(self._clients)} en ligne)")
+        return web.Response(text=f"ScreenPop Relay OK ({len(self._clients)} online)")
 
     async def broadcast_presence(self) -> None:
         names = self.connected_names
@@ -1751,7 +1751,7 @@ class RelayServer:
     async def _handle_ws(self, request: web.Request) -> web.WebSocketResponse:
         ws = web.WebSocketResponse(heartbeat=25)
         await ws.prepare(request)
-        client_name = "Ami"
+        client_name = "Friend"
 
         try:
             auth_msg = await asyncio.wait_for(ws.receive_json(), timeout=8)
@@ -1762,23 +1762,23 @@ class RelayServer:
             provided_pw = str(auth_msg.get("password", ""))
             expected_pw = self.config.relay_password
             if expected_pw and not hmac.compare_digest(provided_pw, expected_pw):
-                await ws.send_json({"type": "error", "message": "Mot de passe incorrect"})
+                await ws.send_json({"type": "error", "message": "Incorrect password"})
                 await ws.close(code=4001, message=b"Invalid password")
-                self._emit_log("Connexion refusée : mot de passe incorrect.", logging.WARNING)
+                self._emit_log("Connection refused: incorrect password.", logging.WARNING)
                 return ws
 
-            client_name = str(auth_msg.get("name", "Ami")).strip()[:40] or "Ami"
+            client_name = str(auth_msg.get("name", "Friend")).strip()[:40] or "Friend"
             self._clients[ws] = client_name
             self._notify_clients()
             await ws.send_json(
                 {
                     "type": "welcome",
-                    "message": "Connecté à ScreenPop",
+                    "message": "Connected to ScreenPop",
                     "users": self.connected_names,
                 }
             )
             await self.broadcast_presence()
-            self._emit_log(f"Ami connecté : {client_name} (total : {len(self._clients)})", logging.INFO)
+            self._emit_log(f"Client connected: {client_name} (total: {len(self._clients)})", logging.INFO)
 
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.TEXT:
@@ -1794,7 +1794,7 @@ class RelayServer:
                             self._clients[ws] = new_name
                             self._notify_clients()
                             await self.broadcast_presence()
-                            self._emit_log(f"Ami renommé : {old_name} -> {new_name}", logging.INFO)
+                            self._emit_log(f"Client renamed: {old_name} -> {new_name}", logging.INFO)
                 elif msg.type == aiohttp.WSMsgType.ERROR:
                     break
         except asyncio.TimeoutError:
@@ -1807,7 +1807,7 @@ class RelayServer:
                 self._notify_clients()
                 await self.broadcast_presence()
                 self._emit_log(
-                    f"Ami déconnecté : {client_name} (restants : {len(self._clients)})",
+                    f"Client disconnected: {client_name} (remaining: {len(self._clients)})",
                     logging.INFO,
                 )
         return ws
@@ -1840,13 +1840,13 @@ class RelayServer:
         cf_bin = find_cloudflared()
         if not cf_bin:
             self._emit_log(
-                "cloudflared introuvable : relais accessible en réseau local uniquement. "
-                "(Installe cloudflared pour un lien public gratuit automatique.)",
+                "cloudflared not found: relay accessible on local network only. "
+                "(Install cloudflared for an automatic public tunnel.)",
                 logging.WARNING,
             )
             return
 
-        self._emit_log("Démarrage du tunnel public Cloudflare...", logging.INFO)
+        self._emit_log("Starting public Cloudflare tunnel...", logging.INFO)
         try:
             proc = await asyncio.create_subprocess_exec(
                 cf_bin,
@@ -1867,13 +1867,13 @@ class RelayServer:
                     https_url = match.group(0)
                     wss_url = https_url.replace("https://", "wss://", 1) + "/ws"
                     self.public_ws_url = wss_url
-                    self._emit_log(f"Tunnel Cloudflare prêt : {wss_url}", logging.INFO)
+                    self._emit_log(f"Cloudflare tunnel ready: {wss_url}", logging.INFO)
                     if self._on_tunnel_url:
                         self._on_tunnel_url(wss_url)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self._emit_log(f"Erreur tunnel Cloudflare : {exc}", logging.ERROR)
+            self._emit_log(f"Cloudflare tunnel error: {exc}", logging.ERROR)
 
 
 class ShieldMediaBot(discord.Client):
@@ -1922,7 +1922,7 @@ class ShieldMediaBot(discord.Client):
                 await self.relay.start()
             except OSError as exc:
                 self._emit_log(
-                    f"Impossible de démarrer le serveur relais (port {self.config.relay_port}) : {exc}",
+                    f"Unable to start relay server (port {self.config.relay_port}): {exc}",
                     logging.ERROR,
                 )
 
@@ -1930,13 +1930,13 @@ class ShieldMediaBot(discord.Client):
         await self.relay.stop()
         await self.deliverer.stop()
         await super().close()
-        self._emit_status("stopped", "Arrêté")
+        self._emit_status("stopped", "Stopped")
 
     async def on_ready(self) -> None:
         user_label = str(self.user) if self.user else "ScreenPop"
-        self._emit_status("online", f"Hôte en ligne ({user_label})")
-        self._emit_log(f"Connecté à Discord : {user_label}")
-        self._emit_log(f"Salon surveillé : {self.config.discord_channel_id}")
+        self._emit_status("online", f"Host online ({user_label})")
+        self._emit_log(f"Connected to Discord: {user_label}")
+        self._emit_log(f"Watching channel: {self.config.discord_channel_id}")
         await self.update_discord_presence(self.relay.connected_names)
 
     def schedule_discord_presence(self, users: list[str]) -> None:
@@ -1951,12 +1951,12 @@ class ShieldMediaBot(discord.Client):
         if not self.is_ready() or self.is_closed():
             return
         if not users:
-            text = "personne en ligne"
+            text = "no one online"
         elif len(users) <= 3:
-            text = f"{len(users)} en ligne : {', '.join(users)}"
+            text = f"{len(users)} online: {', '.join(users)}"
         else:
             shown = ", ".join(users[:3])
-            text = f"{len(users)} en ligne : {shown} +{len(users) - 3}"
+            text = f"{len(users)} online: {shown} +{len(users) - 3}"
         try:
             await self.change_presence(
                 activity=discord.Activity(type=discord.ActivityType.watching, name=text)
@@ -1980,7 +1980,7 @@ class ShieldMediaBot(discord.Client):
         if self.config.enable_relay and self.relay.client_count > 0:
             sent = await self.relay.broadcast_media(job)
             if sent > 0:
-                self._emit_log(f"Diffusé à {sent} ami(s) connecté(s).")
+                self._emit_log(f"Broadcasted to {sent} connected client(s).")
                 if not self.config.enable_pc and not self.config.enable_shield and job.message:
                     emoji = "🎬" if job.media_type in ("video", "gif") else "📺"
                     try:
@@ -2013,7 +2013,7 @@ class ShieldMediaBot(discord.Client):
                 continue
             resolved_items: list[tuple[MediaType, str]]
             if media_type == "reel":
-                self._emit_log(f"Résolution du Reel envoyé par {message.author.display_name}...")
+                self._emit_log(f"Resolving link sent by {message.author.display_name}...")
                 resolved_items = await resolve_reel_for_broadcast(
                     url, self.deliverer.http_session, relay=self.relay
                 )
@@ -2021,7 +2021,7 @@ class ShieldMediaBot(discord.Client):
                 resolved_items = [(media_type, url)]
 
             for final_type, final_url in resolved_items:
-                self._emit_log(f"Média reçu ({final_type}) de {message.author.display_name}")
+                self._emit_log(f"Media received ({final_type}) from {message.author.display_name}")
                 await self._dispatch_job(
                     MediaJob(
                         message=message,
@@ -2038,9 +2038,9 @@ class ShieldMediaBot(discord.Client):
             if cmd in ("!who", "!qui", "!online", "!enligne"):
                 users = self.relay.connected_names
                 if users:
-                    reply = f"👥 **ScreenPop allumé ({len(users)}) :** {', '.join(users)}"
+                    reply = f"👥 **ScreenPop online ({len(users)}):** {', '.join(users)}"
                 else:
-                    reply = "👥 Personne n'a ScreenPop allumé pour le moment."
+                    reply = "👥 Nobody currently has ScreenPop open."
                 try:
                     await message.channel.send(reply)
                 except discord.HTTPException:
@@ -2060,7 +2060,7 @@ class ShieldMediaBot(discord.Client):
                 message=None,
                 media_type=media_type,
                 media_url=url,
-                author="Test ScreenPop",
+                author="ScreenPop Test",
                 caption="",
             )
         )
@@ -2114,7 +2114,7 @@ class RelayClient:
                 message=None,
                 media_type=media_type,
                 media_url=url,
-                author="Test ScreenPop",
+                author="ScreenPop Test",
                 caption="",
             )
         )
@@ -2131,16 +2131,16 @@ class RelayClient:
         ws_url, embedded_pw = parse_invite_string(self.config.client_server_url)
         password = self.config.client_password or embedded_pw
         if not ws_url:
-            self._emit_status("error", "Adresse serveur manquante")
-            self._emit_log("Renseigne le lien d'invitation de ton ami avant de te connecter.", logging.ERROR)
+            self._emit_status("error", "Missing server address")
+            self._emit_log("Enter your host's invite link before connecting.", logging.ERROR)
             return
 
         await self.deliverer.start()
         try:
             while not self._stop_event.is_set():
                 try:
-                    self._emit_status("starting", "Connexion à l'hôte...")
-                    self._emit_log(f"Connexion au serveur relais : {ws_url}")
+                    self._emit_status("starting", "Connecting to server...")
+                    self._emit_log(f"Connecting to relay server: {ws_url}")
                     assert self.deliverer.http_session is not None
                     async with self.deliverer.http_session.ws_connect(
                         ws_url, heartbeat=25, timeout=15
@@ -2165,24 +2165,23 @@ class RelayClient:
                                     continue
                                 msg_type = data.get("type")
                                 if msg_type == "welcome":
-                                    self._emit_status("online", "Connecté à l'hôte")
-                                    self._emit_log("Connecté ! En attente des photos et vidéos Discord...")
+                                    self._emit_status("online", "Connected")
+                                    self._emit_log("Connected! Waiting for Discord photos and videos...")
                                     if isinstance(data.get("users"), list):
                                         self._emit_presence([str(u) for u in data["users"]])
                                 elif msg_type == "presence":
                                     if isinstance(data.get("users"), list):
                                         self._emit_presence([str(u) for u in data["users"]])
                                 elif msg_type == "error":
-                                    err = str(data.get("message", "Erreur d'authentification"))
+                                    err = str(data.get("message", "Authentication error"))
                                     self._emit_status("error", err)
-                                    self._emit_log(f"Serveur : {err}", logging.ERROR)
+                                    self._emit_log(f"Server: {err}", logging.ERROR)
                                     self._stop_event.set()
                                     break
                                 elif msg_type == "media":
                                     mtype = data.get("media_type")
                                     murl = str(data.get("url", ""))
                                     if mtype in ("image", "gif") and _url_has_extension(murl, GIF_EXTENSIONS):
-                                        # Hôte plus ancien : un WebP arrivait comme simple image
                                         mtype = "gif"
                                         murl = _animated_proxy_url(murl)
                                     if mtype in ("image", "gif", "gifv", "video", "reel") and murl.startswith(
@@ -2190,7 +2189,7 @@ class RelayClient:
                                     ):
                                         author = str(data.get("author", "Discord"))
                                         caption = str(data.get("caption", ""))
-                                        self._emit_log(f"Reçu de l'hôte ({mtype}) par {author}")
+                                        self._emit_log(f"Received ({mtype}) from {author}")
                                         await self.deliverer.enqueue(
                                             MediaJob(
                                                 message=None,
@@ -2204,7 +2203,7 @@ class RelayClient:
                                 break
 
                         if ws.close_code == 4001:
-                            self._emit_status("error", "Mot de passe incorrect")
+                            self._emit_status("error", "Incorrect password")
                             self._stop_event.set()
                             break
                 except asyncio.CancelledError:
@@ -2212,8 +2211,8 @@ class RelayClient:
                 except Exception as exc:
                     if self._stop_event.is_set():
                         break
-                    self._emit_status("starting", "Reconnexion dans 5s...")
-                    self._emit_log(f"Connexion interrompue ({exc}) — nouvelle tentative dans 5s...", logging.WARNING)
+                    self._emit_status("starting", "Reconnecting in 5s...")
+                    self._emit_log(f"Connection lost ({exc}) — retrying in 5s...", logging.WARNING)
 
                 if not self._stop_event.is_set():
                     try:
@@ -2225,10 +2224,11 @@ class RelayClient:
             self._emit_presence([])
             await self.deliverer.stop()
             if self._stop_event.is_set():
-                self._emit_status("stopped", "Déconnecté")
+                self._emit_status("stopped", "Disconnected")
 
 
 def main() -> None:
+    """Run ScreenPop in CLI mode (host or client depending on `APP_MODE`)."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
@@ -2240,9 +2240,9 @@ def main() -> None:
         return
 
     if not config.discord_token:
-        raise ValueError("Variable d'environnement manquante : DISCORD_TOKEN")
+        raise ValueError("Missing required environment variable: DISCORD_TOKEN")
     if not config.discord_channel_id:
-        raise ValueError("Variable d'environnement manquante : DISCORD_CHANNEL_ID")
+        raise ValueError("Missing required environment variable: DISCORD_CHANNEL_ID")
     bot = ShieldMediaBot(config=config)
     bot.run(config.discord_token, log_handler=None)
 

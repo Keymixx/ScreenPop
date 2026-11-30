@@ -4,27 +4,27 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-echo "=== Installation de ScreenPop ==="
+echo "=== ScreenPop Installer ==="
 
 if ! command -v python3 >/dev/null 2>&1; then
-    echo "Erreur : python3 n'est pas installé. Installe Python 3.10+ puis relance ./install.sh"
+    echo "Error: python3 is not installed. Install Python 3.10+ and re-run ./install.sh"
     exit 1
 fi
 
-# Réutilise PySide6 du système s'il est déjà installé (utile sous Fedora/Arch récents)
+# Reuse system PySide6 when already installed (useful on Fedora/Arch)
 VENV_ARGS=()
 if python3 -c "import PySide6" >/dev/null 2>&1; then
-    echo "[1/4] PySide6 détecté sur le système : création du .venv avec accès système..."
+    echo "[1/4] System PySide6 detected: creating .venv with system site packages..."
     VENV_ARGS+=(--system-site-packages)
 else
-    echo "[1/4] Création de l'environnement virtuel Python (.venv)..."
+    echo "[1/4] Creating Python virtual environment (.venv)..."
 fi
 
 if [ ! -d ".venv" ]; then
     python3 -m venv "${VENV_ARGS[@]}" .venv
 fi
 
-echo "[2/4] Installation des dépendances Python..."
+echo "[2/4] Installing Python dependencies..."
 .venv/bin/python -m pip install --upgrade pip >/dev/null
 if python3 -c "import PySide6" >/dev/null 2>&1; then
     .venv/bin/pip install "discord.py>=2.4.0" "aiohttp>=3.9.0" "python-dotenv>=1.0.1" "yt-dlp>=2024.12.0"
@@ -32,19 +32,19 @@ else
     .venv/bin/pip install -r requirements.txt
 fi
 
-echo "[3/4] Préparation de la configuration (.env)..."
+echo "[3/4] Preparing configuration (.env)..."
 if [ ! -f ".env" ]; then
     cp .env.example .env
-    echo "  -> Fichier .env créé depuis .env.example (pense à remplir DISCORD_TOKEN et DISCORD_CHANNEL_ID)."
+    echo "  -> Created .env from .env.example."
 else
-    echo "  -> Fichier .env déjà présent (conservé)."
+    echo "  -> Existing .env preserved."
 fi
 
-chmod +x "$SCRIPT_DIR/start.sh" "$SCRIPT_DIR/start_bot.sh" 2>/dev/null || true
+chmod +x "$SCRIPT_DIR/start.sh" 2>/dev/null || true
 
-# Création du raccourci dans le menu d'applications (Linux)
+# Create desktop launcher entry on Linux
 if [ "$(uname -s)" = "Linux" ]; then
-    echo "[4/4] Création du raccourci ScreenPop..."
+    echo "[4/4] Creating ScreenPop application shortcut..."
     APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
     mkdir -p "$APP_DIR"
     ICON_PATH="$SCRIPT_DIR/assets/logo.png"
@@ -75,10 +75,9 @@ Categories=Utility;Network;
     done
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" 2>/dev/null || true
 else
-    echo "[4/4] Installation terminée."
+    echo "[4/4] Installation complete."
 fi
 
 echo
-echo "Installation terminée !"
-echo "1. Ouvre .env et remplis DISCORD_TOKEN, DISCORD_CHANNEL_ID (et SHIELD_IP si tu utilises une TV)."
-echo "2. Lance ScreenPop avec ./start.sh ou depuis le raccourci ScreenPop."
+echo "Installation complete!"
+echo "Launch ScreenPop with ./start.sh or from your ScreenPop app shortcut."

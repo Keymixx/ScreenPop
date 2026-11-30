@@ -93,9 +93,9 @@ Télécharge via **`<> Code -> Download ZIP`** *(ou `git clone https://github.co
 ### 3. Se connecter en 10 secondes
 
 1. Ouvre **ScreenPop**.
-2. Colle le lien d'invitation de ton ami dans **Serveur** *(ex. `screenpop://ton-app.onrender.com/ws#motdepasse` — l'adresse et le mot de passe se remplissent tout seuls)*.
-3. Entre ton nom dans **Mon pseudo**.
-4. Clique sur **`▶ Se connecter`**. Dès que le voyant passe au vert, tu peux réduire la fenêtre.
+2. Colle le lien d'invitation de ton ami dans **Server** *(ex. `screenpop://ton-app.onrender.com/ws#motdepasse` — l'adresse et le mot de passe se remplissent tout seuls)*.
+3. Entre ton nom dans **Display name**.
+4. Clique sur **`▶ Connect`**. Dès que le voyant passe au vert, tu peux réduire la fenêtre.
 
 ---
 
@@ -103,12 +103,38 @@ Télécharge via **`<> Code -> Download ZIP`** *(ou `git clone https://github.co
 
 | Action | Comment faire |
 | :--- | :--- |
-| **Calibrer taille & position** | Clique sur **`📐 Calibrer taille & position`**, déplace/redimensionne le cadre *(flèches + `Maj` pour ajuster au pixel)*, puis clique sur **`✓ OK`** ou `Entrée`. |
-| **Régler le volume en direct** | Utilise le curseur **`🔊 Son`** dans ScreenPop ou fais défiler la **molette de la souris** sur la vidéo en cours. |
-| **Fermer un overlay** | Clique sur **`✕`**, clique sur la vidéo, appuie sur **`Échap`**, ou clique sur **`⏹ Fermer`** dans l'appli. |
-| **Tester sans attendre Discord** | Clique sur **`🧪 Photo`** ou **`🎬 Vidéo`**. |
-| **Voir qui a ScreenPop allumé** | Regarde **`👥 En ligne`** dans l'appli, le statut du bot Discord, ou tape **`!qui`** / **`!who`** dans le salon. |
-| **Mettre à jour ScreenPop** | Clique sur **`🔄`** en haut *(ou sur **`⬇ Mettre à jour`** quand la bannière apparaît)*. |
+| **Calibrer taille & position** | Clique sur **`📐 Calibrate Size & Position`**, déplace/redimensionne le cadre *(flèches + `Maj` pour ajuster au pixel)*, puis clique sur **`✓ OK`** ou `Entrée`. |
+| **Régler le volume en direct** | Utilise le curseur **`🔊 Sound`** dans ScreenPop ou fais défiler la **molette de la souris** sur la vidéo en cours. |
+| **Fermer un overlay** | Clique sur **`✕`**, clique sur la vidéo, appuie sur **`Échap`**, ou clique sur **`⏹ Dismiss`** dans l'appli. |
+| **Tester sans attendre Discord** | Clique sur **`🧪 Test Photo`** ou **`🎬 Test Video`**. |
+| **Voir qui a ScreenPop allumé** | Regarde **`👥 Online`** dans l'appli, le statut du bot Discord, ou tape **`!who`** / **`!qui`** dans le salon. |
+| **Mettre à jour ScreenPop** | Clique sur **`🔄`** en haut *(ou sur **`⬇ Update`** quand la bannière apparaît)*. |
+
+---
+
+## Structure du projet
+
+```text
+ScreenPop/
+├── assets/                   # Icônes de l'application (logo.png, logo.ico)
+├── screenpop/                # Package Python principal
+│   ├── __init__.py
+│   ├── bot.py                # Bot Discord, relais WebSocket & extracteurs médias
+│   ├── gui.py                # Interface desktop PySide6 responsive
+│   ├── overlay.py            # Overlay effet glass isolé & calibration visuelle
+│   ├── server.py             # Serveur relais cloud 24h/24
+│   └── updater.py            # Mise à jour GitHub en 1 clic
+├── scripts/
+│   └── test_shield.py        # Script de test Android TV / NVIDIA Shield
+├── gui.py                    # Lanceur racine desktop
+├── server.py                 # Lanceur racine serveur cloud (Render / Docker)
+├── install.sh / start.sh     # Installeur & lanceur Linux / macOS
+├── install.bat / ScreenPop.bat  # Installeur & lanceur Windows
+├── requirements.txt          # Dépendances client desktop
+├── requirements-server.txt   # Dépendances serveur cloud
+├── Dockerfile & render.yaml  # Déploiement Docker & Render.com
+└── README.md / README.fr.md  # Documentation anglaise & française
+```
 
 ---
 

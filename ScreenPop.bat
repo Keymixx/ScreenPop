@@ -2,7 +2,7 @@
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\pythonw.exe" (
-    echo Lance d'abord install.bat pour installer ScreenPop.
+    echo Run install.bat first to install ScreenPop.
     pause
     exit /b 1
 )

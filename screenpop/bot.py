@@ -407,10 +407,15 @@ def extract_reel_urls(text: str) -> list[str]:
     return found
 
 
-def strip_urls_from_caption(text: str, urls: list[str]) -> str:
+ANY_URL_RE = re.compile(r"<?https?://[^\s<>]+>?", re.IGNORECASE)
+
+
+def strip_urls_from_caption(text: str, urls: list[str] | None = None) -> str:
+    """Remove all HTTP(S) links from a Discord message so raw URLs never appear as overlay captions."""
     cleaned = text
-    for u in urls:
+    for u in urls or ():
         cleaned = cleaned.replace(u, "")
+    cleaned = ANY_URL_RE.sub("", cleaned)
     return " ".join(cleaned.split()).strip()
 
 

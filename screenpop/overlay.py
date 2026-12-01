@@ -212,6 +212,7 @@ class ShadowLabel(QtWidgets.QLabel):
         painter.end()
 
 
+ANY_URL_RE = re.compile(r"<?https?://[^\s<>]+>?", re.IGNORECASE)
 CAPTION_TAG_RE = re.compile(
     r"\[(up|top|haut|u|h|down|bottom|bot|bas|d|b|mid|center|centre|milieu|c)\]",
     re.IGNORECASE,
@@ -224,7 +225,7 @@ def parse_caption_layout(raw: str) -> tuple[str, str, str]:
     Defaults to top placement. Supports tags such as `[up]` / `[haut]`, `[down]` / `[bas]`,
     `[mid]` / `[centre]`, combining tags (`[up] Top [down] Bottom`), or shorthand `Top | Bottom`.
     """
-    text = raw.strip()
+    text = " ".join(ANY_URL_RE.sub("", raw).split()).strip()
     if not text:
         return "", "", ""
 
